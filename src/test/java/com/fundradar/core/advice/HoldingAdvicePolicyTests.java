@@ -2,8 +2,10 @@ package com.fundradar.core.advice;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fundradar.core.direction1d.Direction1dCalendar;
 import org.junit.jupiter.api.Test;
 import java.time.Instant;
+import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class HoldingAdvicePolicyTests {
@@ -59,6 +61,29 @@ class HoldingAdvicePolicyTests {
     @Test void bothDownReduceWithoutSellingAll() throws Exception {
         var result=decide(personal(),rating(),review("DOWN","DOWN"));assertEquals("REDUCE",result.path("decision").asText());assertFalse(result.has("score"));
     }
+    @Test void currentMidnightForecastSupportsQualifiedAdviceBeforeTheTargetStarts() throws Exception {
+        var personal=personal();
+        personal.put("preference","SHORT");
+        var forecast=review("DOWN","UP");
+        forecast.put("adoptedAt","2026-11-16T12:00:00+08:00");
+        forecast.putObject("currentForecastWindow").put("baseNavDate","2026-11-16")
+                .put("targetNavDate","2026-11-17").put("nextWindowOpenAt","2026-11-17T00:00:00+08:00")
+                .put("calendarVersion",Direction1dCalendar.VERSION);
+        forecast.path("periods").forEach(p -> ((ObjectNode)p)
+                .put("baseNavDate","2026-11-16").put("startDate","2026-11-17"));
+
+        var result=decide(personal,rating(),forecast);
+        assertEquals("REDUCE",result.path("decision").asText());
+        assertEquals("QUALIFIED",result.path("adviceState").asText());
+        assertTrue(result.path("executionConstraints").toString().contains("2026-11-13最近公布"));
+
+        var oldPosition=personal.deepCopy();
+        ((ObjectNode)oldPosition.path("position")).put("navDate","2026-11-12");
+        assertTrue(decide(oldPosition,rating(),forecast).path("decision").isNull());
+
+        var expired=policy.decide("123456",personal,rating(),forecast,json.nullNode(),Instant.parse("2026-11-16T16:00:00Z"));
+        assertTrue(expired.path("decision").isNull());
+    }
     @Test void onlyOnePeriodCannotNormalizeMissingEvidence() throws Exception {
         var v=review("UP","UP");v.withArray("periods").remove(1);var result=decide(personal(),rating(),v);
         assertTrue(result.path("decision").isNull());assertEquals("INSUFFICIENT",result.path("adviceState").asText());
@@ -76,6 +101,48 @@ class HoldingAdvicePolicyTests {
     @Test void partialStaleAndExpiredRatingCannotPretendComplete() throws Exception {
         for(String state:new String[]{"PARTIAL","STALE","WITHDRAWN"}) {var r=rating();r.put("status",state);assertTrue(decide(personal(),r,review("UP","UP")).path("decision").isNull());}
         var r=rating();r.put("validUntil","2026-11-15T00:00:00Z");assertTrue(decide(personal(),r,review("UP","UP")).path("decision").isNull());
+    }
+    private ObjectNode partialRating() throws Exception {
+        var r=rating();
+        r.remove("score");
+        r.put("status","PARTIAL").put("partialScore","71");
+        r.putObject("scoreCoverage").put("pointWeight","90");
+        var dimensions=r.putArray("dimensions");
+        dimensions.addObject().put("name","风险控制").put("score","75");
+        dimensions.addObject().put("name","目标执行").putNull("score");
+        return r;
+    }
+    @Test void dailyPartialRatingSupportsHoldingOrReducingWithNamedGaps() throws Exception {
+        for(String direction:List.of("UP","DOWN")) {
+            var result=policy.decide("123456",personal(),partialRating(),review(direction,"DOWN"),json.nullNode(),now,true);
+            assertEquals("UP".equals(direction)?"HOLD":"REDUCE",result.path("decision").asText());
+            assertEquals("QUALIFIED",result.path("adviceState").asText());
+            assertTrue(result.path("qualityAssessment").asText().contains("风险控制 75分"));
+            assertTrue(result.path("missingOptionalFactors").toString().contains("缺：目标执行"));
+            assertTrue(result.path("reassessmentConditions").toString().contains("五日和二十日"));
+        }
+    }
+    @Test void dailyFallbackUsesKnownPositionAndNamesMissingInputs() throws Exception {
+        var result=policy.decide("123456",personal(),json.nullNode(),json.nullNode(),json.nullNode(),now,true);
+        assertEquals("AVOID",result.path("decision").asText());
+        assertEquals("QUALIFIED",result.path("adviceState").asText());
+        assertTrue(result.path("summary").asText().startsWith("暂缓加仓"));
+        assertTrue(result.path("facts").toString().contains("当前持有100份"));
+        assertTrue(result.path("missingOptionalFactors").toString().contains("五日缺少"));
+        assertTrue(result.path("reassessmentConditions").toString().contains("关键缺项补齐"));
+    }
+    @Test void dailyPartialRatingCannotOverrideFundingOrAnExistingSell() throws Exception {
+        var noFunding=personal();
+        noFunding.remove("funding");
+        var existingSell=personal();
+        existingSell.withArray("orders").addObject().put("side","SELL");
+        for(var account:List.of(noFunding,existingSell)) {
+            var result=policy.decide("123456",account,partialRating(),review("DOWN","DOWN"),json.nullNode(),now,true);
+            assertEquals("AVOID",result.path("decision").asText());
+        }
+        var stale=partialRating().put("asOfDate","2026-09-30");
+        assertEquals("AVOID",policy.decide("123456",personal(),stale,review("UP","UP"),json.nullNode(),now,true)
+                .path("decision").asText());
     }
     @Test void retrospectiveAndFutureSourcesNeverDriveActions() throws Exception {
         for(String field:new String[]{"kind","sourceCutoff","endDate"}) {

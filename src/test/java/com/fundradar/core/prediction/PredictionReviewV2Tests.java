@@ -52,6 +52,10 @@ class PredictionReviewV2Tests {
         var expected=json.createObjectNode();expected.putArray("items").add(view());expected.putNull("nextCursor");
         when(client.get("/funds/013330/review-v2/history")).thenReturn(expected);
         assertEquals(expected,service.reviewHistory("013330",null,null));
+        var cursorId=UUID.randomUUID();
+        when(client.get("/funds/013330/review-v2/history?before=2026-11-24T19:42:44.311597Z&beforeId="+cursorId))
+                .thenReturn(expected);
+        assertEquals(expected,service.reviewHistory("013330","2026-11-25T03:42:44.311597+08:00",cursorId));
         assertThrows(IllegalArgumentException.class,()->service.reviewHistory("013330","2026-11-16T00:00:00Z",null));
         var wrong=json.createObjectNode();wrong.putArray("items").addObject().put("fundCode","021740");
         when(client.get("/funds/013330/review-v2/history")).thenReturn(wrong);
@@ -62,6 +66,17 @@ class PredictionReviewV2Tests {
         login(false);when(scope.follows(user,"013330")).thenReturn(true);
         var expected=view();when(client.get("/funds/013330/review-v2")).thenReturn(expected);
         assertEquals(expected,service.reviewV2("013330"));verifyNoInteractions(database);
+    }
+    @Test void otherHistoryReadersForwardCursorInUtcWithoutPreEncoding() {
+        login(false);when(scope.follows(user,"013330")).thenReturn(true);
+        var page=json.createObjectNode();page.putArray("items");
+        var cursorId=UUID.randomUUID();
+        var query="before=2026-11-24T19:42:44.311597Z&beforeId="+cursorId;
+        when(client.get("/funds/013330/history?limit=30&"+query)).thenReturn(page);
+        when(client.get("/funds/013330/analysis-reviews?"+query)).thenReturn(page);
+        assertSame(page,service.history("013330","2026-11-24T19:42:44.311597+00:00",cursorId));
+        assertSame(page,service.analysisReviews("013330","2026-11-25T03:42:44.311597+08:00",cursorId));
+        verifyNoInteractions(database);
     }
     @Test void currentWindowRequiresOwnershipAndCanShowDatesWithoutAReview() throws Exception {
         assertThrows(AuthenticationRequiredException.class,()->service.currentForecast("013330"));

@@ -28,11 +28,17 @@ class HoldingAdviceServiceTests {
         var saved=json.createObjectNode().put("fundCode","123456").put("strategyVersion",HoldingAdvicePolicy.VERSION)
                 .put("validUntil","2026-11-18T00:00:00Z").put("summary","已保存原文");
         saved.set("personalSnapshot",personal);saved.set("ratingSnapshot",json.createObjectNode().put("score",70));
-        saved.set("predictionSnapshot",json.createObjectNode().put("decision","UP"));
+        var forecast=json.createObjectNode().put("fundCode","123456");
+        var window=forecast.putObject("window").put("targetNavDate","2026-11-18");
+        var review=forecast.putObject("review").put("fundCode","123456").put("decision","UP");
+        var savedSnapshot=review.deepCopy();
+        savedSnapshot.set("currentForecastWindow",window);
+        saved.set("predictionSnapshot",savedSnapshot);
         when(query.list()).thenReturn(List.of(saved.toString()));
         var client=mock(MultiPredictionClient.class);
         when(client.rating("123456")).thenReturn(changed.equals("rating")?json.createObjectNode().put("score",71):saved.path("ratingSnapshot"));
-        when(client.get("/funds/123456/review-v2")).thenReturn(changed.equals("prediction")?json.createObjectNode().put("decision","ABSTAIN"):saved.path("predictionSnapshot"));
+        if(changed.equals("prediction")) review.put("decision","ABSTAIN");
+        when(client.get("/funds/123456/review-v2/current-window")).thenReturn(forecast);
         var legacy=mock(DecisionServiceV2.class);when(legacy.latestMine()).thenReturn(List.of());
         var service=new HoldingAdviceService(db,json,client,mock(DiagnosisClient.class),new HoldingAdvicePolicy(json),legacy,
                 mock(TransactionTemplate.class),Clock.fixed(Instant.parse("2026-11-17T05:30:00Z"),ZoneOffset.UTC)) {
@@ -60,7 +66,7 @@ class HoldingAdviceServiceTests {
         var tx=mock(TransactionTemplate.class);
         when(tx.execute(any())).thenAnswer(call -> ((TransactionCallback<?>)call.getArgument(0)).doInTransaction(null));
         var client=mock(MultiPredictionClient.class);when(client.rating("123456")).thenReturn(json.nullNode());
-        when(client.get("/funds/123456/review-v2")).thenReturn(json.nullNode());
+        when(client.get("/funds/123456/review-v2/current-window")).thenReturn(json.nullNode());
         var diagnoses=mock(DiagnosisClient.class);when(diagnoses.read(anyString(),any())).thenThrow(new IllegalStateException("unavailable"));
         var first=json.readTree("""
             {"position":{"shares":"100","availableShares":"100","navDate":"2026-11-13"},"orders":[],"plans":[]}

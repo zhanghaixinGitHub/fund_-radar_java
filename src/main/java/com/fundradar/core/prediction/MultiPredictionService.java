@@ -73,6 +73,9 @@ public class MultiPredictionService {
     }
     public JsonNode currentForecast(String code) {
         owns(user(false),code);
+        return currentForecastForFund(code);
+    }
+    JsonNode currentForecastForFund(String code) {
         var value=client.get("/funds/"+code+"/review-v2/current-window");
         if(value==null || !code.equals(value.path("fundCode").asText()) || !value.path("window").isObject()
                 || !value.path("window").path("periods").isArray() || !value.has("review"))
@@ -102,10 +105,13 @@ public class MultiPredictionService {
     /** 历史页必须读取第二版正式档案，不能只读旧版预测表或事后回看表。 */
     public JsonNode reviewHistory(String code,String before,UUID beforeId) {
         owns(user(false),code);
+        return reviewHistoryForFund(code,before,beforeId);
+    }
+    JsonNode reviewHistoryForFund(String code,String before,UUID beforeId) {
         if((before==null)!=(beforeId==null)) throw new IllegalArgumentException("分析历史分页参数不完整");
-        if(before!=null) java.time.Instant.parse(before);
-        var result=client.get("/funds/"+code+"/review-v2/history"+(before==null?"":"?before="
-                +java.net.URLEncoder.encode(before,java.nio.charset.StandardCharsets.UTF_8)+"&beforeId="+beforeId));
+        var cursorTime=before==null ? null : java.time.Instant.parse(before);
+        var result=client.get("/funds/"+code+"/review-v2/history"+(cursorTime==null ? ""
+                : "?before="+cursorTime+"&beforeId="+beforeId));
         if(!result.path("items").isArray()) throw new IllegalStateException("分析历史暂时无法读取");
         for(var item:result.path("items")) {
             if(!code.equals(item.path("fundCode").asText()) || !item.path("periods").isArray())
@@ -132,12 +138,18 @@ public class MultiPredictionService {
     }
     public JsonNode history(String code,String before,UUID beforeId) {
         UUID user=user(false); owns(user,code);
-        if(before!=null) java.time.Instant.parse(before);
-        return client.get("/funds/"+code+"/history?limit=30"+(before==null?"":"&before="+java.net.URLEncoder.encode(before,java.nio.charset.StandardCharsets.UTF_8))
+        return historyForFund(code,before,beforeId);
+    }
+    JsonNode historyForFund(String code,String before,UUID beforeId) {
+        var cursorTime=before==null ? null : java.time.Instant.parse(before);
+        return client.get("/funds/"+code+"/history?limit=30"+(cursorTime==null ? "" : "&before="+cursorTime)
                 +(beforeId==null?"":"&beforeId="+beforeId));
     }
     public JsonNode historyDays(String code,List<String> dates) {
         owns(user(false),code);
+        return historyDaysForFund(code,dates);
+    }
+    JsonNode historyDaysForFund(String code,List<String> dates) {
         if(dates.isEmpty()||dates.size()>50||new HashSet<>(dates).size()!=dates.size())
             throw new IllegalArgumentException("INVALID_HISTORY_DATES");
         for(var day:dates) if(!java.time.LocalDate.parse(day).toString().equals(day))
@@ -147,10 +159,13 @@ public class MultiPredictionService {
     /** 回看只作为历史资料返回；不得写公共预测引用或提交到期对错核验。 */
     public JsonNode analysisReviews(String code,String before,UUID beforeId) {
         owns(user(false),code);
+        return analysisReviewsForFund(code,before,beforeId);
+    }
+    JsonNode analysisReviewsForFund(String code,String before,UUID beforeId) {
         if((before==null)!=(beforeId==null)) throw new IllegalArgumentException("回看分页参数不完整");
-        if(before!=null) java.time.Instant.parse(before);
-        var result=client.get("/funds/"+code+"/analysis-reviews"+(before==null?"":"?before="
-                +java.net.URLEncoder.encode(before,java.nio.charset.StandardCharsets.UTF_8)+"&beforeId="+beforeId));
+        var cursorTime=before==null ? null : java.time.Instant.parse(before);
+        var result=client.get("/funds/"+code+"/analysis-reviews"+(cursorTime==null ? ""
+                : "?before="+cursorTime+"&beforeId="+beforeId));
         for(var item:result.path("items")) {
             if(!code.equals(item.path("fundCode").asText())
                     || !"COMPREHENSIVE_ASOF_REVIEW".equals(item.path("recordType").asText())

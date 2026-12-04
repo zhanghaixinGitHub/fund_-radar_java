@@ -444,7 +444,12 @@ public class Direction1dRepository {
         long count=db.sql("SELECT count(*)"+condition).param("u",user).param("code",code==null?"":code).param("start",start).param("end",end)
                 .param("branch",branch).param("assessment",assessment).query(Long.class).single();
         var out=new LinkedHashMap<String,Object>();out.put("items",rows.stream().map(this::render).toList());out.put("totalCount",count);out.put("page",page);out.put("pageSize",size);
-        if(!rows.isEmpty()){var last=rows.get(rows.size()-1);out.put("nextCursor",Map.of("beforeDate",last.get("target_nav_date"),"beforeId",last.get("forecast_id")));}
+        if (!rows.isEmpty()) {
+            var last = rows.get(rows.size() - 1);
+            // JDBC 日期按日历日期返回，避免 JSON 序列化把它转成带时区的时刻。
+            out.put("nextCursor", Map.of("beforeDate", last.get("target_nav_date").toString(),
+                    "beforeId", last.get("forecast_id")));
+        }
         return out;
     }
     public List<Map<String,Object>> metrics(UUID user) {

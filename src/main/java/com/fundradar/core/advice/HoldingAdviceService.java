@@ -36,6 +36,9 @@ public class HoldingAdviceService {
         return generateFor(user,code);
     }
     public JsonNode generateFor(UUID user,String code) {
+        return generateFor(user,code,false);
+    }
+    public JsonNode generateFor(UUID user,String code,boolean dailyReference) {
         boolean permitted=db.sql("""
             SELECT EXISTS(SELECT 1 FROM user_account a WHERE a.user_id=:u AND a.status='ACTIVE'
             AND (a.role='SYSTEM_ADMIN' OR (SELECT count(DISTINCT rp.permission_code) FROM role_permission rp
@@ -49,7 +52,7 @@ public class HoldingAdviceService {
         JsonNode rating=json.nullNode(),review=json.nullNode(),diagnosis=json.nullNode();
         var errors=new ArrayList<String>();
         try {rating=client.rating(code);}catch(MultiPredictionClient.PredictionServiceFailure e){errors.add("评分暂时无法读取。");}
-        try {review=client.get("/funds/"+code+"/review-v2");}catch(MultiPredictionClient.PredictionServiceFailure e){errors.add("四周期分析暂时无法读取。");}
+        try {review=currentPrediction(code);}catch(MultiPredictionClient.PredictionServiceFailure e){errors.add("四周期分析暂时无法读取。");}
         try {
             var facts=diagnoses.read(code,at.atZone(ZoneId.of("Asia/Shanghai")).toLocalDate());
             diagnosis=json.valueToTree(facts);
@@ -57,7 +60,7 @@ public class HoldingAdviceService {
                 ((ObjectNode)diagnosis.path("items").get(i)).put("dataAsOfDate",facts.items().get(i).dataAsOfDate().toString());
         }
         catch(RuntimeException e){errors.add("补充诊断暂时无法读取，未参与本次判断。");}
-        var report=policy.decide(code,before,rating,review,diagnosis,clock.instant());
+        var report=policy.decide(code,before,rating,review,diagnosis,clock.instant(),dailyReference);
         for(String error:errors) report.withArray("missingOptionalFactors").add(error);
         if(!errors.isEmpty() && report.hasNonNull("decision")) report.put("adviceState","QUALIFIED");
         if(!errors.isEmpty() && rating.isNull() && review.isNull() && !report.hasNonNull("decision")) {
@@ -110,7 +113,7 @@ public class HoldingAdviceService {
         if("CURRENT".equals(view.path("applicability").asText())) {
             try {
                 if(!saved.path("ratingSnapshot").equals(client.rating(code))
-                    || !saved.path("predictionSnapshot").equals(client.get("/funds/"+code+"/review-v2"))) {
+                    || !saved.path("predictionSnapshot").equals(currentPrediction(code))) {
                     view.put("applicability","CHANGED");view.put("applicabilityMessage","基金评分或分析已有变化，请重新评估。");
                 }
             } catch(MultiPredictionClient.PredictionServiceFailure e) {
@@ -118,6 +121,15 @@ public class HoldingAdviceService {
             }
         }
         return view;
+    }
+    private JsonNode currentPrediction(String code) {
+        var forecast=client.get("/funds/"+code+"/review-v2/current-window");
+        if(forecast==null || !code.equals(forecast.path("fundCode").asText())
+                || !forecast.path("window").isObject() || !(forecast.path("review") instanceof ObjectNode review)
+                || !code.equals(review.path("fundCode").asText())) return json.nullNode();
+        var snapshot=review.deepCopy();
+        snapshot.set("currentForecastWindow",forecast.path("window"));
+        return snapshot;
     }
     public List<JsonNode> latestMine() {
         UUID user=owner(false);

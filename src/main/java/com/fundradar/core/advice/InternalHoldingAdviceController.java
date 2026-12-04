@@ -16,9 +16,10 @@ public class InternalHoldingAdviceController {
     private final HoldingAdviceService service;private final AiServiceProperties config;
     public InternalHoldingAdviceController(HoldingAdviceService service,AiServiceProperties config) {this.service=service;this.config=config;}
     @PostMapping("/users/{owner}/funds/{code}/generate")
-    public Object generate(HttpServletRequest request,@PathVariable UUID owner,@PathVariable String code) {
+    public Object generate(HttpServletRequest request,@PathVariable UUID owner,@PathVariable String code,
+                           @RequestParam(name="dailyReference",defaultValue="false") boolean dailyReference) {
         authorize(request);
-        return PredictionWebData.of(service.generateFor(owner,code));
+        return PredictionWebData.of(service.generateFor(owner,code,dailyReference));
     }
     @GetMapping("/users/{owner}/funds/{code}/current")
     public Object current(HttpServletRequest request,@PathVariable UUID owner,@PathVariable String code) {

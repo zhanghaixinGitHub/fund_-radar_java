@@ -55,6 +55,10 @@ public class Direction1dService {
     /** 按原预测读取可核对的指标作用；基金、本人权限与两端原文字节必须一致。 */
     public JsonNode evidence(String code,UUID forecastId) {
         UUID user=user(false); requireFund(user,code);
+        return evidenceForOwner(user,code,forecastId);
+    }
+    /** 供已通过基金范围校验的入口读取本人关联的原始依据。 */
+    public JsonNode evidenceForOwner(UUID user,String code,UUID forecastId) {
         var source=repo.evidenceSource(user,code,forecastId);
         var result=client.get("/forecast-jobs/"+source.get("source_job_id")+"/evidence");
         if(!code.equals(result.path("fundCode").asText())
@@ -164,11 +168,16 @@ public class Direction1dService {
         return repo.history(user(false),code,start,end,page,size);
     }
     public Map<String,Object> history(String code,LocalDate start,LocalDate end,int page,int size,LocalDate beforeDate,UUID beforeId,String branch,String assessment) {
+        return historyForOwner(user(false),code,start,end,page,size,beforeDate,beforeId,branch,assessment);
+    }
+    /** 供已通过基金范围校验的入口读取本人预测档案。 */
+    public Map<String,Object> historyForOwner(UUID owner,String code,LocalDate start,LocalDate end,int page,int size,
+            LocalDate beforeDate,UUID beforeId,String branch,String assessment) {
         validatePage(page,size);
         if(start.isAfter(end) || (beforeDate==null)!=(beforeId==null)
                 || !Set.of("","FIXED","WEEKLY","ALWAYS_UP","ALWAYS_NON_UP","ALWAYS_FLAT","ALWAYS_DOWN","INITIAL_MAJORITY","MOMENTUM").contains(branch)
                 || !Set.of("","ASSESSED","PENDING").contains(assessment)) throw new IllegalArgumentException("INVALID_RANGE");
-        return repo.history(user(false),code,start,end,page,size,beforeDate,beforeId,branch,assessment);
+        return repo.history(owner,code,start,end,page,size,beforeDate,beforeId,branch,assessment);
     }
     public Map<String,Object> detail(UUID id) { return repo.detail(user(false),id); }
     public Map<String,Object> metrics() { return Map.of("branches",repo.metrics(user(false)),"labelBasis","FIRST_OBSERVED",

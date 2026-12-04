@@ -2,6 +2,7 @@ package com.fundradar.core.direction1d;
 
 import com.fundradar.core.common.api.ApiResponse;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import java.time.LocalDate;
@@ -43,7 +44,8 @@ public class Direction1dController {
     @GetMapping("/prediction-1d/history") public ApiResponse<?> history(@RequestParam(required=false) String fundCode,
         @RequestParam(defaultValue="2021-01-01") LocalDate startDate,@RequestParam(defaultValue="2026-12-31") LocalDate endDate,
         @RequestParam(defaultValue="1") int page,@RequestParam(defaultValue="20") int pageSize,
-        @RequestParam(required=false) LocalDate beforeDate,@RequestParam(required=false) UUID beforeId,
+        @RequestParam(required=false) @DateTimeFormat(iso=DateTimeFormat.ISO.DATE) LocalDate beforeDate,
+        @RequestParam(required=false) UUID beforeId,
         @RequestParam(defaultValue="") String branch,@RequestParam(defaultValue="") String assessment) {
         return ApiResponse.success(service.history(fundCode,startDate,endDate,page,pageSize,beforeDate,beforeId,branch,assessment));
     }
