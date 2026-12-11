@@ -61,6 +61,101 @@ class HoldingAdvicePolicyTests {
     @Test void bothDownReduceWithoutSellingAll() throws Exception {
         var result=decide(personal(),rating(),review("DOWN","DOWN"));assertEquals("REDUCE",result.path("decision").asText());assertFalse(result.has("score"));
     }
+    @Test void reviewedBalancedAdviceUsesMarketAndCompanyConfirmationIndependentlyOfEstimatedDate() throws Exception {
+        var forecast=review("DOWN","DOWN");
+        ((ObjectNode)forecast.path("periods").get(1)).put("kind","ESTIMATED_OUTLOOK").putNull("endDate")
+                .put("estimatedEndDate","2027-01-04").put("estimatedEndDateBasis","跨年估值日待确认")
+                .put("excludedFromAccuracy",true);
+        var evidence=forecast.putObject("adviceEvidence").put("fundCode","123456")
+                .put("sourceCutoff","2026-11-16T10:00:00+08:00").put("holdingAsOf","2026-09-30");
+        var companies=evidence.putArray("companies");
+        for(int index=0;index<10;index++) companies.addObject().put("stockCode","stock-"+index);
+        var market=evidence.putObject("market").put("assessment","指数和底层基金走势").put("status","NOT_CONFIRMED");
+        var operations=evidence.putObject("operations").put("assessment","重仓公司回款与交付").put("status","NOT_CONFIRMED");
+
+        var holding=decide(personal(),rating(),forecast);
+        assertEquals("HOLD",holding.path("decision").asText());
+        assertEquals(10,holding.path("adviceBrief").path("companies").size());
+        market.put("status","CONFIRMED");
+        assertEquals("HOLD",decide(personal(),rating(),forecast).path("decision").asText());
+        operations.put("status","CONFIRMED");
+        assertEquals("REDUCE",decide(personal(),rating(),forecast).path("decision").asText());
+        evidence.put("sourceCutoff","2026-11-15T10:00:00+08:00");
+        assertFalse(decide(personal(),rating(),forecast).has("adviceBrief"));
+    }
+    @Test void chipFundSavesReductionAndBlockedOperationWithSameCompanyTable() throws Exception {
+        var forecast=review("DOWN","DOWN").put("fundCode","008888");
+        var rating=rating().put("fundCode","008888");
+        var personal=personal();
+        var evidence=forecast.putObject("adviceEvidence").put("fundCode","008888")
+                .put("sourceCutoff","2026-11-16T10:00:00+08:00").put("holdingAsOf","2026-09-30").put("coveragePct","64.56");
+        var companies=evidence.putArray("companies");
+        for(int index=0;index<10;index++) companies.addObject().put("stockCode","stock-"+index);
+        evidence.putObject("market").put("assessment","板块和底层净值偏弱").put("status","CONFIRMED");
+        evidence.putObject("operations").put("assessment","重仓公司回款转弱").put("status","CONFIRMED");
+
+        var reduced=policy.decide("008888",personal,rating,forecast,json.nullNode(),now,true);
+        var reduceBrief=reduced.path("adviceBrief");
+        assertEquals("REDUCE",reduced.path("decision").asText());
+        assertEquals(companies,reduceBrief.path("companies"));
+        assertTrue(reduceBrief.path("reasons").toString().contains("回款转弱"));
+        assertTrue(reduceBrief.path("reconsider").asText().contains("主要利空缓解"));
+
+        personal.withArray("orders").addObject().put("side","SELL");
+        var paused=policy.decide("008888",personal,rating,forecast,json.nullNode(),now,true);
+        var pausedBrief=paused.path("adviceBrief");
+        assertEquals("AVOID",paused.path("decision").asText());
+        assertEquals(companies,pausedBrief.path("companies"));
+        assertTrue(pausedBrief.path("reasons").toString().contains("待确认卖出"));
+        assertTrue(pausedBrief.path("reconsider").asText().contains("可卖份额恢复"));
+
+        ((ObjectNode)forecast.path("periods").get(1)).put("decision","ABSTAIN");
+        var incomplete=policy.decide("008888",personal,rating,forecast,json.nullNode(),now,true);
+        assertEquals("AVOID",incomplete.path("decision").asText());
+        assertEquals(companies,incomplete.path("adviceBrief").path("companies"));
+        assertTrue(incomplete.path("adviceBrief").path("reasons").toString().contains("二十日缺少"));
+
+        evidence.put("sourceCutoff","2026-11-15T10:00:00+08:00");
+        assertFalse(policy.decide("008888",personal,rating,forecast,json.nullNode(),now,true).has("adviceBrief"));
+    }
+    @Test void flexibleFundSavesReductionAndBlockedOperationWithSameCompanyTable() throws Exception {
+        var forecast=review("DOWN","DOWN").put("fundCode","002112");
+        var rating=rating().put("fundCode","002112");
+        var personal=personal();
+        var evidence=forecast.putObject("adviceEvidence").put("fundCode","002112")
+                .put("sourceCutoff","2026-11-16T10:00:00+08:00").put("holdingAsOf","2026-09-30").put("coveragePct","73.17");
+        var companies=evidence.putArray("companies");
+        for(int index=0;index<10;index++) companies.addObject().put("stockCode","stock-"+index);
+        evidence.putObject("market").put("assessment","光通信和PCB重仓普遍下跌").put("status","CONFIRMED");
+        evidence.putObject("operations").put("assessment","重仓公司回款与财务可信度承压").put("status","CONFIRMED");
+        var events=evidence.putArray("recentEvents");
+        events.addObject().put("publishedAt","2026-12-04T20:34:36+08:00").put("title","中际实际回购")
+                .put("impact","对披露权重形成支撑").put("url","https://example.com/announcement");
+
+        var reduced=policy.decide("002112",personal,rating,forecast,json.nullNode(),now,true);
+        assertEquals("REDUCE",reduced.path("decision").asText());
+        assertEquals(companies,reduced.path("adviceBrief").path("companies"));
+        assertTrue(reduced.path("adviceBrief").path("reconsider").asText().contains("五日和二十日"));
+        assertFalse(reduced.path("adviceBrief").path("reconsider").asText().contains("芯片"));
+        assertEquals(events,reduced.path("adviceBrief").path("recentEvents"));
+
+        personal.withArray("orders").addObject().put("side","SELL");
+        var paused=policy.decide("002112",personal,rating,forecast,json.nullNode(),now,true);
+        assertEquals("AVOID",paused.path("decision").asText());
+        assertEquals(companies,paused.path("adviceBrief").path("companies"));
+        assertTrue(paused.path("adviceBrief").path("reasons").toString().contains("待确认卖出"));
+        assertTrue(paused.path("adviceBrief").path("reconsider").asText().contains("可卖份额恢复"));
+
+        personal.withArray("orders").removeAll();
+        rating.put("status","STALE").putNull("score");
+        var qualified=policy.decide("002112",personal,rating,forecast,json.nullNode(),now,true);
+        assertEquals("AVOID",qualified.path("decision").asText());
+        assertFalse(qualified.path("adviceBrief").path("reasons").toString().contains("缺本期有效评分"));
+        assertEquals(events,qualified.path("adviceBrief").path("recentEvents"));
+
+        evidence.put("sourceCutoff","2026-11-15T10:00:00+08:00");
+        assertFalse(policy.decide("002112",personal,rating,forecast,json.nullNode(),now,true).has("adviceBrief"));
+    }
     @Test void currentMidnightForecastSupportsQualifiedAdviceBeforeTheTargetStarts() throws Exception {
         var personal=personal();
         personal.put("preference","SHORT");
@@ -121,6 +216,16 @@ class HoldingAdvicePolicyTests {
             assertTrue(result.path("missingOptionalFactors").toString().contains("缺：目标执行"));
             assertTrue(result.path("reassessmentConditions").toString().contains("五日和二十日"));
         }
+    }
+    @Test void dailyDimensionOnlyPartialRatingDoesNotInventAnAggregate() throws Exception {
+        var rating=partialRating();rating.remove("partialScore");
+        var result=policy.decide("123456",personal(),rating,review("DOWN","DOWN"),json.nullNode(),now,true);
+        assertEquals("REDUCE",result.path("decision").asText());
+        assertTrue(result.path("qualityAssessment").asText().contains("1个评分分项"));
+        assertTrue(result.path("qualityAssessment").asText().contains("风险控制 75分"));
+        assertFalse(result.path("qualityAssessment").asText().contains("null"));
+        assertFalse(result.path("missingOptionalFactors").toString().contains("缺本期有效评分"));
+        assertNull(result.path("score").asText(null));
     }
     @Test void dailyFallbackUsesKnownPositionAndNamesMissingInputs() throws Exception {
         var result=policy.decide("123456",personal(),json.nullNode(),json.nullNode(),json.nullNode(),now,true);

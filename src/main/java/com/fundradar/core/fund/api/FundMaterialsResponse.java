@@ -24,6 +24,8 @@ public record FundMaterialsResponse(boolean available, String fundCode, String a
     public record Business(String name, BigDecimal sales, String currency, String endDate) {}
     public record Disclosure(String category, String endDate, String publishedDate, String summary) {}
     public record Quote(String date, BigDecimal close, BigDecimal changePct) {}
+    public record CompanyIntroduction(String summary, String sourceName, String sourceUrl) {}
     public record Company(String stockCode, String stockName, boolean latestHeld, List<Financial> history,
-            List<Business> business, List<Disclosure> disclosures, Quote quote, String sourceName, String notice) {}
+            List<Business> business, List<Disclosure> disclosures, Quote quote, String sourceName, String notice,
+            CompanyIntroduction introduction) {}
 }

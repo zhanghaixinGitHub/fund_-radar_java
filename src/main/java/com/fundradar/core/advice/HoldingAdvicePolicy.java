@@ -15,8 +15,30 @@ public class HoldingAdvicePolicy {
     public static final String PREVIOUS_VERSION="HOLDING_ADVICE_V4_EVIDENCE";
     public static final String VERSION="HOLDING_ADVICE_V5_PERSONAL";
     private static final ZoneId ZONE=ZoneId.of("Asia/Shanghai");
+    private static final String REVIEW_REDUCTION="如果芯片指数和底层ETF净值继续同向走弱、多数芯片股仍下跌，同时新披露确认重仓公司回款继续转差或重要订单延期，且五日和二十日仍偏跌，就重新评估减仓。若先触及自己的亏损限制，优先复核持仓。";
     private final ObjectMapper json;
     public HoldingAdvicePolicy(ObjectMapper json) {this.json=json;}
+
+    static boolean usesSingleColumnAdvice(String code) {
+        return "008888".equals(code) || "002112".equals(code);
+    }
+
+    private static String reviewReduction(String code) {
+        if("002112".equals(code)) return "账户估值覆盖本轮基准日且二十日正式日期确认后，若五日和二十日仍偏跌，同时重仓公司回款、财务可信度或订单主要利空没有缓解，就重新评估减仓。若先触及本人确认的亏损限制，优先复核持仓。";
+        return REVIEW_REDUCTION;
+    }
+
+    private static String overlapRisk(String code) {
+        if("008888".equals(code)) return "芯片风险";
+        if("002112".equals(code)) return "光通信和算力硬件集中风险";
+        return "相关行业集中风险";
+    }
+
+    private static boolean drivesCurrentOperation(String gap) {
+        return gap.contains("持仓净值尚未覆盖") || gap.contains("二十日正式到期")
+                || gap.contains("用款") || gap.contains("可卖份额") || gap.contains("待确认卖出")
+                || gap.contains("卖出安排") || gap.contains("持仓有待核对");
+    }
 
     public ObjectNode decide(String code,JsonNode personal,JsonNode rating,JsonNode review,JsonNode diagnosis,Instant now) {
         return decide(code,personal,rating,review,diagnosis,now,false);
@@ -61,6 +83,7 @@ public class HoldingAdvicePolicy {
         }
         for(var limitation:rating.path("limitations")) result.withArray("neutralEvidence").add(limitation.asText());
         var active=new HashMap<String,JsonNode>();var seen=new HashSet<String>();
+        String preference=personal.path("preference").asText("");
         var forecastWindow=review.path("currentForecastWindow");
         LocalDate windowBase=date(forecastWindow.path("baseNavDate").asText());
         LocalDate windowTarget=date(forecastWindow.path("targetNavDate").asText());
@@ -77,7 +100,11 @@ public class HoldingAdvicePolicy {
             if("CONDITIONAL_OUTLOOK".equals(kind)) {
                 result.withArray("neutralEvidence").add("半年仅为有条件展望，不作为确定日期的操作方向。");continue;
             }
-            LocalDate start=date(period.path("startDate").asText()),end=date(period.path("endDate").asText());
+            LocalDate start=date(period.path("startDate").asText()),end=assessmentEnd(period);
+            boolean estimated="ESTIMATED_OUTLOOK".equals(kind) && "BALANCED".equals(preference)
+                    && "T20_V1".equals(horizon) && period.path("excludedFromAccuracy").asBoolean()
+                    && !period.hasNonNull("endDate") && !period.path("estimatedEndDateBasis").asText("").isBlank()
+                    && start!=null && end!=null && end.getYear()>start.getYear();
             LocalDate base=date(period.path("baseNavDate").asText());
             boolean nextValuationForecast=currentWindow && windowTarget.equals(start) && windowBase.equals(base);
             boolean timeValid=start!=null && end!=null && !end.isBefore(start) && !end.isBefore(today)
@@ -86,7 +113,7 @@ public class HoldingAdvicePolicy {
             boolean provenance=known(period.path("sourceCutoff").asText(),now) && known(period.path("analysisAt").asText(),now);
             boolean explained=!period.path("primaryReason").asText("").isBlank()
                     && !period.path("counterReason").asText("").isBlank() && !period.path("conditions").isEmpty();
-            if(!"DATED_ANALYSIS".equals(kind) || !timeValid || !provenance || !explained
+            if((!"DATED_ANALYSIS".equals(kind) && !estimated) || !timeValid || !provenance || !explained
                     || !Set.of("UP","DOWN","FLAT").contains(period.path("decision").asText())) {
                 result.withArray("neutralEvidence").add(label(horizon)+"当前不提供可用方向："+
                         (!timeValid || "RETROSPECTIVE".equals(kind)?"区间已结束或尚未开始，仅供参考。":period.path("awaitingReason").asText("资料或结论尚不足。")));
@@ -107,7 +134,6 @@ public class HoldingAdvicePolicy {
             addUnique(result,"opposingEvidence",period.path("counterReason").asText());
             for(var condition:period.path("conditions")) addUnique(result,"reassessmentConditions",condition.asText());
         }
-        String preference=personal.path("preference").asText("");
         boolean explicitPreference=Set.of("SHORT","BALANCED","LONG").contains(preference);
         if(!explicitPreference) missing.add("尚未确认投资偏好，不把默认均衡当作本人选择。");
         List<String> required=switch(preference) {
@@ -137,6 +163,15 @@ public class HoldingAdvicePolicy {
         limits.add("未核齐本次申赎开放状态及逐笔持有期限费用，不提供精确买卖数量；实际以交易渠道为准。");
         limits.add("未记录经核实的可追加现金及全部资金占用，本次不建议新增投入，也不提供买入金额。");
         if(personal.hasNonNull("knownWeightPct")) limits.add("本基金占当前已知持仓市值"+personal.path("knownWeightPct").asText()+"%；未覆盖部分不计为零，也不代表完整行业风险。");
+        var overlap=diagnosis.path("disclosedOverlap");
+        if(overlap.path("checked").asBoolean() && !overlap.path("funds").isEmpty()) {
+            var matches=new ArrayList<String>();
+            for(var other:overlap.path("funds"))
+                matches.add(other.path("fundCode").asText()+"持有"+other.path("stocks").asText());
+            limits.add("持仓重叠："+String.join("，",matches)+"。按"+overlap.path("reportDate").asText()
+                    +"披露权重和当前持仓市值估算，其他基金另有约"+overlap.path("additionalAmount").asText()
+                    +"元投向同一批股票。把这部分一并算进"+overlapRisk(code)+"，本次暂缓加仓。");
+        }
         var qualityParts=new ArrayList<String>();
         if(ratingUsable) for(var dimension:rating.path("dimensions")) {
             String conclusion=dimension.path("assessment").path("conclusion").asText("");
@@ -146,6 +181,15 @@ public class HoldingAdvicePolicy {
                 :partial==null?"基金质量依据尚不足。":partial.assessment();
         String timing="五日或二十日依据不足，暂不形成操作判断。";
         String action=null,summary="资料尚不足，暂不形成综合建议。";
+        boolean estimatedMedium="ESTIMATED_OUTLOOK".equals(active.getOrDefault("T20_V1",json.createObjectNode())
+                .path("kind").asText());
+        var reviewedEvidence=review.path("adviceEvidence");
+        boolean singleColumnFund=usesSingleColumnAdvice(code);
+        boolean useReviewedEvidence="BALANCED".equals(preference)
+                && active.containsKey("T5_V1") && active.containsKey("T20_V1")
+                && usableAdviceEvidence(code,reviewedEvidence,active.get("T5_V1"),active.get("T20_V1"));
+        boolean marketConfirmed="CONFIRMED".equals(reviewedEvidence.path("market").path("status").asText());
+        boolean operationsConfirmed="CONFIRMED".equals(reviewedEvidence.path("operations").path("status").asText());
         if(missing.isEmpty()) {
             String shortDirection=active.containsKey("T5_V1")?active.get("T5_V1").path("decision").asText():"";
             String medium=active.containsKey("T20_V1")?active.get("T20_V1").path("decision").asText():"";
@@ -153,7 +197,8 @@ public class HoldingAdvicePolicy {
             boolean reduce=switch(preference) {
                 case "SHORT" -> "DOWN".equals(shortDirection);
                 case "LONG" -> "DOWN".equals(medium) && "DOWN".equals(longer);
-                default -> "DOWN".equals(shortDirection) && "DOWN".equals(medium);
+                default -> "DOWN".equals(shortDirection) && "DOWN".equals(medium)
+                        && (useReviewedEvidence ? marketConfirmed && operationsConfirmed : !estimatedMedium);
             };
             action=reduce?"REDUCE":"HOLD";
             timing=switch(preference) {
@@ -162,7 +207,20 @@ public class HoldingAdvicePolicy {
                 default -> "按本人均衡偏好同时核对五日与二十日；两者均向下时考虑减仓，方向分歧时暂不追随短期变化。";
             };
             summary=reduce?"考虑减仓，先核对费用与可卖份额。":"继续持有，暂缓加仓；关注主要依据是否变化。";
+            if(useReviewedEvidence) {
+                timing="结合板块走势和重仓公司的回款、交付判断是否减仓。二十日到期日用于复核预测区间。";
+                if("HOLD".equals(action)) summary="继续持有现有份额，暂缓加仓。";
+            } else if(estimatedMedium) {
+                timing="均衡配置同时看五日和二十日。二十日按预计日期提供方向，减仓判断仍需结合正式日期及主要利空复核。";
+                if("DOWN".equals(shortDirection) && "DOWN".equals(medium))
+                    summary="现有份额继续持有，暂缓加仓。五日偏跌，二十日参考也偏跌，待正式日期确认并复核主要利空后评估是否减仓。";
+            }
         }
+        if(estimatedMedium)
+            missing.add("二十日正式到期估值日待确认，预计日期只用于本次参考判断。");
+        if(overlap.isObject())
+            missing.add(overlap.path("checked").asBoolean() ? "季报只覆盖部分持仓，完整同股和行业重叠仍待核实。"
+                    : "相关基金的同报告期持仓资料尚未读齐，暂缓追加"+overlapRisk(code)+"。");
         // 资金安排是实际决策门槛。未知不按零处理，用款需要不等同于已核实的现金缺口。
         FundingCheck funding=checkFunding(personal,required,active,today,now);
         for(String gap:funding.missing()) addUnique(result,"missingOptionalFactors",gap);
@@ -208,7 +266,9 @@ public class HoldingAdvicePolicy {
             action="REDUCE";summary="已触及本人确认规则，考虑减仓并先复核操作条件。";
             timing="本次优先提示已确认个人规则；公共分析缺项仍保留，不宣称资料齐全。";
         }
-        if("REDUCE".equals(action) && (pendingSell || !available)) {
+        boolean blockedReduction="REDUCE".equals(action) && (pendingSell || !available);
+        String reductionBasis=blockedReduction?summary:null;
+        if(blockedReduction) {
             action=null;summary="暂缓新增操作，先处理待确认卖出或可卖份额限制；原减仓依据仍需复核。";
             missing.add("已有卖出安排或没有可卖份额，本次不重复形成卖出建议。");
             limits.add("此处暂缓操作不代表看好后续走势。");
@@ -227,17 +287,74 @@ public class HoldingAdvicePolicy {
                 addUnique(result,"reassessmentConditions","当期缺失评分补齐，或新资料改变已核实分项时，重评基金质量和持仓判断。");
             if(action==null) {
                 action="AVOID";
-                summary=funding.useDue()?"暂缓加仓，先核对用款所需现金和赎回到账时间，再决定是否调整现有份额。"
-                        :"暂缓加仓，先核对报告列出的缺项和已有订单，再决定是否调整现有份额。";
+                if(!singleColumnFund || !blockedReduction) {
+                    summary=funding.useDue()?"暂缓加仓，先核对用款所需现金和赎回到账时间，再决定是否调整现有份额。"
+                            :"暂缓加仓，先核对报告列出的缺项和已有订单，再决定是否调整现有份额。";
+                }
                 timing=active.isEmpty()?"当前缺可用预测，待正式方向更新后复核。"
                         :"结合已读回的方向继续观察，待本人偏好对应的周期和持仓条件核实后复核。";
                 addUnique(result,"reassessmentConditions","列出的关键缺项补齐，或已确认的个人风险线触发时，重新核对是否需要调整现有份额。");
-            } else if("HOLD".equals(action) || ("REDUCE".equals(action) && !ruleTriggered && !funding.lossLimitReached())) {
+            } else if("HOLD".equals(action) && !useReviewedEvidence) {
                 String horizons=String.join("和",required.stream().map(HoldingAdvicePolicy::label).toList());
-                addUnique(result,"reassessmentConditions","HOLD".equals(action)
-                        ? horizons+"均转为偏跌，或原有支撑事实发生变化时，重新判断是否减仓。"
-                        : horizons+"中有方向转为持平或偏涨，或主要利空缓解时，重新核对减仓依据。");
+                addUnique(result,"reassessmentConditions",estimatedMedium
+                        ? "二十日正式日期确认后，若五日仍偏跌、二十日仍偏跌，且两期的主要利空没有缓解，重新评估是否减仓。"
+                        : horizons+"均转为偏跌，或原有支撑事实发生变化时，重新判断是否减仓。");
+            } else if("REDUCE".equals(action) && !ruleTriggered && !funding.lossLimitReached()) {
+                String horizons=String.join("和",required.stream().map(HoldingAdvicePolicy::label).toList());
+                addUnique(result,"reassessmentConditions",horizons+"中有方向转为持平或偏涨，或主要利空缓解时，重新核对减仓依据。");
             }
+        }
+        boolean reviewedHold=useReviewedEvidence && "HOLD".equals(action);
+        // 短期方向缺失时，同轮核实的公司资料仍可展示，操作判断仍走上面的门槛。
+        JsonNode firstPeriod=review.path("periods").path(0);
+        boolean sameCompanyReview=singleColumnFund && action!=null && code.equals(review.path("fundCode").asText())
+                && known(firstPeriod.path("sourceCutoff").asText(),now)
+                && usableAdviceEvidence(code,reviewedEvidence,firstPeriod,firstPeriod);
+        if(reviewedHold || sameCompanyReview) {
+            var brief=result.putObject("adviceBrief");
+            brief.put("action",switch(action) {
+                case "HOLD" -> "继续持有，暂缓加仓";
+                case "REDUCE" -> "考虑减仓，先核对操作条件";
+                default -> "暂缓操作";
+            });
+            String reconsider=reviewReduction(code);
+            if(!reviewedHold) {
+                addUnique(brief,"reasons",summary);
+                if("AVOID".equals(action)) {
+                    if(blockedReduction) addUnique(brief,"reasons",reductionBasis);
+                    for(var gap:missing)
+                        if(!"002112".equals(code) || drivesCurrentOperation(gap.asText()))
+                            addUnique(brief,"reasons",gap.asText());
+                    reconsider=blockedReduction
+                            ? "待确认卖出处理完毕或可卖份额恢复后，先用最新持仓和原减仓依据重新判断是否还需减仓。"
+                            : funding.useDue()
+                            ? "核实用款日期、可用现金和赎回到账时间后，再判断现有份额是否需要调整。"
+                            : "补齐以上影响操作的缺项或触及本人确认的风险线时，重新判断是否调整现有份额。";
+                } else {
+                    addUnique(brief,"reasons",timing);
+                    for(String horizon:required) if(active.containsKey(horizon))
+                        addUnique(brief,"reasons",active.get(horizon).path("primaryReason").asText());
+                    String horizons=String.join("和",required.stream().map(HoldingAdvicePolicy::label).toList());
+                    if("REDUCE".equals(action)) {
+                        for(String reason:funding.reasons()) addUnique(brief,"reasons",reason);
+                        reconsider=ruleTriggered || funding.lossLimitReached()
+                                ? "持仓收益、回撤或本人确认的资金承受条件变化后，重新核对触发项和是否仍需减仓。"
+                                : horizons+"的方向改善或原有主要利空缓解时，重新核对减仓依据。";
+                    } else {
+                        reconsider=horizons+"的方向转弱或原有支撑事实变化时，重新判断是否减仓。";
+                    }
+                }
+            }
+            addUnique(brief,"reasons",reviewedEvidence.path("market").path("assessment").asText());
+            addUnique(brief,"reasons",reviewedEvidence.path("operations").path("assessment").asText()
+                    +(reviewedHold?" 已核对的个人资金承受条件暂未触发。":""));
+            brief.put("reconsider",reconsider);
+            if(estimatedMedium) brief.put("estimatedEndDate",active.get("T20_V1").path("estimatedEndDate").asText());
+            for(String field:List.of("sourceCutoff","holdingAsOf","coveragePct","companies"))
+                brief.set(field,reviewedEvidence.path(field));
+            if(reviewedEvidence.path("recentEvents").isArray())
+                brief.set("recentEvents",reviewedEvidence.path("recentEvents"));
+            addUnique(result,"reassessmentConditions",reconsider);
         }
         if(action!=null) { result.put("decision",action);result.put("adviceState",missing.isEmpty() && !pendingBaseNav?"READY":"QUALIFIED"); }
         result.put("summary",summary);result.put("qualityAssessment",quality);result.put("timingAssessment",timing);
@@ -247,10 +364,22 @@ public class HoldingAdvicePolicy {
         addUnique(result,"reassessmentConditions","投资偏好、资金安排、持仓、订单、定投或本人规则变化后重新评估；下一个北京时间自然日不自动沿用本次操作判断。");
         return result;
     }
+    private static boolean usableAdviceEvidence(String code,JsonNode evidence,JsonNode five,JsonNode twenty) {
+        String cutoff=evidence.path("sourceCutoff").asText("");
+        if(!code.equals(evidence.path("fundCode").asText()) || cutoff.isBlank()
+                || !cutoff.equals(five.path("sourceCutoff").asText()) || !cutoff.equals(twenty.path("sourceCutoff").asText())
+                || date(evidence.path("holdingAsOf").asText())==null || evidence.path("companies").size()!=10) return false;
+        for(String field:List.of("market","operations")) {
+            var assessment=evidence.path(field);
+            if(!Set.of("CONFIRMED","NOT_CONFIRMED").contains(assessment.path("status").asText())
+                    || assessment.path("assessment").asText("").isBlank()) return false;
+        }
+        return true;
+    }
     private record ReferenceRating(String assessment,String gap) {}
 
     private ReferenceRating partialRating(JsonNode rating,ObjectNode result) {
-        if(!"PARTIAL".equals(rating.path("status").asText()) || number(rating,"partialScore").isEmpty()) return null;
+        if(!"PARTIAL".equals(rating.path("status").asText())) return null;
         var scored=new ArrayList<String>();
         var unscored=new ArrayList<String>();
         for(var dimension:rating.path("dimensions")) {
@@ -265,7 +394,9 @@ public class HoldingAdvicePolicy {
         }
         if(scored.isEmpty()) return null;
         String coverage=rating.path("scoreCoverage").path("pointWeight").asText("");
-        String prefix="已核实当期部分评分"+rating.path("partialScore").asText()+"分"
+        var partialScore=number(rating,"partialScore");
+        String prefix=(partialScore.isPresent()?"已核实当期部分评分"+partialScore.get().toPlainString()+"分"
+                :"已核实当期"+scored.size()+"个评分分项")
                 +(coverage.isBlank()?"":"，覆盖原评分权重"+coverage+"%");
         String gap=unscored.isEmpty()?"当期完整总分仍缺。":"当期评分未齐，缺："+String.join("、",unscored)+"。";
         return new ReferenceRating(prefix+"。已有分项："+String.join("、",scored)+"。",gap);
@@ -326,7 +457,7 @@ public class HoldingAdvicePolicy {
             else {
                 LocalDate end=today;
                 for(String horizon:required) if(active.containsKey(horizon)) {
-                    LocalDate candidate=date(active.get(horizon).path("endDate").asText());
+                    LocalDate candidate=assessmentEnd(active.get(horizon));
                     if(candidate!=null && candidate.isAfter(end)) end=candidate;
                 }
                 useDue=!useDate.isAfter(end);
@@ -375,6 +506,10 @@ public class HoldingAdvicePolicy {
         return null;
     }
     private static LocalDate date(String value) {try{return LocalDate.parse(value);}catch(RuntimeException e){return null;}}
+    private static LocalDate assessmentEnd(JsonNode period) {
+        return date(period.path("ESTIMATED_OUTLOOK".equals(period.path("kind").asText())
+                ?"estimatedEndDate":"endDate").asText());
+    }
     private static boolean future(String value,Instant now) {try{return OffsetDateTime.parse(value).toInstant().isAfter(now);}catch(RuntimeException e){return false;}}
     private static boolean known(String value,Instant now) {try{return !OffsetDateTime.parse(value).toInstant().isAfter(now);}catch(RuntimeException e){return false;}}
     public static String label(String horizon) {return Map.of("T1","一日","T5_V1","五日","T20_V1","二十日","M6_V1","半年").getOrDefault(horizon,"本周期");}

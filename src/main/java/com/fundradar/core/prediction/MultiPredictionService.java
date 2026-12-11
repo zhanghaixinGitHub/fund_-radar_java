@@ -94,10 +94,11 @@ public class MultiPredictionService {
             String kind=period.path("kind").asText();
             if(!expected.contains(horizon) || !seen.add(horizon)
                     || !Set.of("UP","DOWN","ABSTAIN").contains(period.path("decision").asText())
-                    || !Set.of("DATED_ANALYSIS","RETROSPECTIVE","CONDITIONAL_OUTLOOK").contains(kind)
+                    || !Set.of("DATED_ANALYSIS","RETROSPECTIVE","CONDITIONAL_OUTLOOK","ESTIMATED_OUTLOOK").contains(kind)
                     || !"LOW".equals(period.path("confidence").asText())
-                    || ("RETROSPECTIVE".equals(kind) || "CONDITIONAL_OUTLOOK".equals(kind))
-                       && !period.path("excludedFromAccuracy").asBoolean())
+                    || !"DATED_ANALYSIS".equals(kind) && !period.path("excludedFromAccuracy").asBoolean()
+                    || "ESTIMATED_OUTLOOK".equals(kind) && (period.hasNonNull("endDate")
+                       || !period.hasNonNull("estimatedEndDate") || period.path("estimatedEndDateBasis").asText("").isBlank()))
                 throw new IllegalStateException("第二版分析的周期或结果状态不一致");
         }
         return value;

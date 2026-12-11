@@ -28,6 +28,11 @@ public class MultiPredictionClient {
         if(code==null || !code.matches("[0-9]{6}")) throw new IllegalArgumentException("基金代码不正确");
         return request(config.getBaseUrl()+"/internal/v1/funds/"+code+"/rating",null);
     }
+    public JsonNode composition(java.util.List<String> codes) {
+        if(codes.isEmpty() || codes.size()>100 || codes.stream().anyMatch(code->!code.matches("[0-9]{6}")))
+            throw new IllegalArgumentException("基金构成范围不正确");
+        return request(config.getBaseUrl()+"/internal/v1/funds/composition?fundCodes="+String.join(",",codes),null);
+    }
     public JsonNode post(String path,Object body) { return request(path,body); }
     private JsonNode request(String path,Object body) {
         boolean idempotent=body==null || path.endsWith("/outcomes") ||

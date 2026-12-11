@@ -60,6 +60,10 @@ public class HoldingAdviceService {
                 ((ObjectNode)diagnosis.path("items").get(i)).put("dataAsOfDate",facts.items().get(i).dataAsOfDate().toString());
         }
         catch(RuntimeException e){errors.add("补充诊断暂时无法读取，未参与本次判断。");}
+        if(usesEstimatedPeriod(review) || (HoldingAdvicePolicy.usesSingleColumnAdvice(code) && review.path("adviceEvidence").isObject())) {
+            if(!(diagnosis instanceof ObjectNode)) diagnosis=json.createObjectNode();
+            ((ObjectNode)diagnosis).set("disclosedOverlap",disclosedOverlap(code,before));
+        }
         var report=policy.decide(code,before,rating,review,diagnosis,clock.instant(),dailyReference);
         for(String error:errors) report.withArray("missingOptionalFactors").add(error);
         if(!errors.isEmpty() && report.hasNonNull("decision")) report.put("adviceState","QUALIFIED");
@@ -123,13 +127,63 @@ public class HoldingAdviceService {
         return view;
     }
     private JsonNode currentPrediction(String code) {
-        var forecast=client.get("/funds/"+code+"/review-v2/current-window");
+        String path="/funds/"+code+"/review-v2/current-window";
+        var forecast=client.get(HoldingAdvicePolicy.usesSingleColumnAdvice(code)?path+"?include_advice=true":path);
         if(forecast==null || !code.equals(forecast.path("fundCode").asText())
                 || !forecast.path("window").isObject() || !(forecast.path("review") instanceof ObjectNode review)
                 || !code.equals(review.path("fundCode").asText())) return json.nullNode();
         var snapshot=review.deepCopy();
         snapshot.set("currentForecastWindow",forecast.path("window"));
+        if(forecast.path("adviceEvidence").isObject()) snapshot.set("adviceEvidence",forecast.path("adviceEvidence"));
         return snapshot;
+    }
+    private static boolean usesEstimatedPeriod(JsonNode review) {
+        for(var period:review.path("periods"))
+            if("ESTIMATED_OUTLOOK".equals(period.path("kind").asText())) return true;
+        return false;
+    }
+    private ObjectNode disclosedOverlap(String code,JsonNode personal) {
+        var result=json.createObjectNode().put("checked",false);
+        if(!personal.path("portfolioComplete").asBoolean()) return result;
+        var positions=new LinkedHashMap<String,BigDecimal>();
+        for(var position:personal.path("portfolio"))
+            positions.put(position.path("fundCode").asText(),new BigDecimal(position.path("marketValue").asText()));
+        try {
+            var reports=client.composition(List.copyOf(positions.keySet())).path("funds");
+            JsonNode target=null;
+            for(var fund:reports)
+                if(code.equals(fund.path("fundCode").asText())) target=fund.path("themes");
+            if(target==null || !target.hasNonNull("endDate") || target.path("holdings").isEmpty()) return result;
+            var ownStocks=new HashSet<String>();
+            for(var stock:target.path("holdings")) ownStocks.add(stock.path("stockCode").asText());
+            var matches=result.putArray("funds");
+            BigDecimal total=BigDecimal.ZERO;
+            boolean compared=false;
+            for(var other:reports) {
+                String otherCode=other.path("fundCode").asText();
+                var theme=other.path("themes");
+                // 同一报告期比较，已披露的同一股票按各基金真实市值计算，不按基金名称猜行业。
+                if(code.equals(otherCode) || !positions.containsKey(otherCode)
+                        || !target.path("endDate").equals(theme.path("endDate"))) continue;
+                if(theme.path("holdings").isEmpty()) continue;
+                compared=true;
+                var stocks=new LinkedHashSet<String>();
+                BigDecimal amount=BigDecimal.ZERO;
+                for(var stock:theme.path("holdings")) {
+                    if(!ownStocks.contains(stock.path("stockCode").asText()) || !stock.path("weightPct").isNumber()) continue;
+                    stocks.add(stock.path("stockName").asText());
+                    amount=amount.add(positions.get(otherCode).multiply(stock.path("weightPct").decimalValue()).movePointLeft(2));
+                }
+                if(amount.signum()==0) continue;
+                matches.addObject().put("fundCode",otherCode).put("stocks",String.join("、",stocks));
+                total=total.add(amount);
+            }
+            if("008888".equals(code) && positions.size()>1 && !compared) return result;
+            return result.put("checked",true).put("reportDate",target.path("endDate").asText())
+                    .put("additionalAmount",total.setScale(2,RoundingMode.HALF_UP).toPlainString());
+        } catch(MultiPredictionClient.PredictionServiceFailure | IllegalArgumentException error) {
+            return result;
+        }
     }
     public List<JsonNode> latestMine() {
         UUID user=owner(false);
