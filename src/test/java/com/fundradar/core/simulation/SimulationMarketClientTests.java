@@ -61,6 +61,33 @@ class SimulationMarketClientTests {
         client.market("007045", LocalDate.of(2026, 9, 4), LocalDate.of(2026, 10, 9));
     }
 
+    @Test void marketResponseCarriesSimulationOnlyDividendCoverage() {
+        String hash = "e1".repeat(32);
+        String body = """
+                {"fundCode":"007045","fundName":"样本","supported":true,"reason":null,"source":"TUSHARE_PRO_FUND",
+                 "navs":[{"navDate":"2026-09-07","unitNav":"1.1000","accumulatedNav":"1.1",
+                           "announcedOn":"2026-09-08","revision":"v1"}],
+                 "dividends":[],"dividendsVerifiedAt":null,"refreshStatus":"INTERVAL_VERIFIED",
+                 "refreshMessage":"TS_EX_DATE_RECONCILIATION_V1",
+                 "dividendCoverage":{"fundCode":"007045","startDate":"2026-09-07","endDate":"2026-09-07",
+                   "observedAt":"2026-09-08T00:01:00+08:00","evidenceSha256":"%s","basis":"TS_EX_DATE_RECONCILIATION_V1"}}
+                """.formatted(hash);
+        server.createContext("/", exchange -> {
+            var bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type","application/json");
+            exchange.sendResponseHeaders(200,bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        var data = client(Duration.ofSeconds(3)).market("007045",LocalDate.of(2026,9,4),LocalDate.of(2026,9,8));
+        assertNull(data.dividendsVerifiedAt());
+        assertEquals("INTERVAL_VERIFIED",data.refreshStatus());
+        assertEquals(new SimulationTypes.SimulationDividendCoverage("007045",LocalDate.of(2026,9,7),
+                LocalDate.of(2026,9,7),java.time.Instant.parse("2026-09-07T16:01:00Z"),hash,
+                "TS_EX_DATE_RECONCILIATION_V1"),data.dividendCoverage());
+    }
+
     @Test void scheduledCallsGenerateDistinctTracesAndRestoreCallerContext() {
         var traces = new ArrayList<String>();
         server.createContext("/", exchange -> {

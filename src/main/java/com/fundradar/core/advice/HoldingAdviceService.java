@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fundradar.core.auth.CurrentUserContext;
 import com.fundradar.core.auth.PermissionCode;
 import com.fundradar.core.prediction.MultiPredictionClient;
+import com.fundradar.core.simulation.SimulationAccounting;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -229,8 +230,7 @@ public class HoldingAdviceService {
               'funding',(SELECT jsonb_build_object('preferenceId',f.preference_id,'status',f.status,'input',f.payload,'confirmedAt',f.confirmed_at)
                 FROM account_funding_preference f WHERE f.user_id=:u ORDER BY confirmed_at DESC,revision DESC,scope DESC,preference_id DESC LIMIT 1),
               'position',(SELECT p.snapshot || jsonb_build_object('issue',p.issue,
-                'frozenShares',COALESCE((SELECT sum(o.shares) FROM sim_order o WHERE o.user_id=:u AND o.fund_code=:c AND o.status='PENDING' AND o.side='SELL'),0)::text,
-                'availableShares',GREATEST(0,(p.snapshot->>'shares')::numeric-COALESCE((SELECT sum(o.shares) FROM sim_order o WHERE o.user_id=:u AND o.fund_code=:c AND o.status='PENDING' AND o.side='SELL'),0))::text)
+                'frozenShares',COALESCE((SELECT sum(o.shares) FROM sim_order o WHERE o.user_id=:u AND o.fund_code=:c AND o.status='PENDING' AND o.side='SELL'),0)::text)
                 FROM sim_position p WHERE p.user_id=:u AND p.fund_code=:c),
               'orders',COALESCE((SELECT jsonb_agg(jsonb_build_object('orderId',o.order_id,'side',o.side,'amount',o.amount::text,'shares',o.shares::text,'eligibleDate',o.eligible_date) ORDER BY o.order_id)
                 FROM sim_order o WHERE o.user_id=:u AND o.fund_code=:c AND o.status='PENDING'),'[]'::jsonb),
@@ -248,6 +248,13 @@ public class HoldingAdviceService {
             rule.set("source",raw);result.set("rule",rule);
         }
         var position=result.path("position");
+        if(position instanceof ObjectNode held) {
+            // 与“我的持仓”复用同一算法。总份额可能含已确认但下个交易日才可用的买入。
+            BigDecimal sellable=SimulationAccounting.sellableShares(
+                    quantity(held,"shares"),quantity(held,"availableShares"),quantity(held,"frozenShares"),
+                    held.path("issue").asText(null));
+            held.put("availableShares",sellable.toPlainString());
+        }
         // 旧持仓序列化的LocalDate为数组，统一为业务日期字符串再参与判断。
         if(position.isObject() && position.path("navDate").isArray() && position.path("navDate").size()==3) {
             var d=position.path("navDate");((ObjectNode)position).put("navDate",LocalDate.of(d.get(0).asInt(),d.get(1).asInt(),d.get(2).asInt()).toString());
@@ -265,6 +272,11 @@ public class HoldingAdviceService {
         if(complete) result.put("portfolioMarketValue",total.toPlainString());
         if(complete && total.signum()>0 && position.hasNonNull("marketValue")) result.put("knownWeightPct",new BigDecimal(position.path("marketValue").asText()).multiply(BigDecimal.valueOf(100)).divide(total,2,RoundingMode.HALF_UP).toPlainString());
         return result;
+    }
+    private static BigDecimal quantity(JsonNode position,String field) {
+        if(!position.hasNonNull(field)) return null;
+        try { return new BigDecimal(position.path(field).asText()); }
+        catch(NumberFormatException e) { return null; }
     }
     private ObjectNode decode(String value) {
         try{return (ObjectNode)json.readTree(value);}catch(Exception e){throw new IllegalStateException("建议资料无法读取",e);}

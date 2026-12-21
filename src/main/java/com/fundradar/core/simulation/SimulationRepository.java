@@ -177,7 +177,8 @@ public class SimulationRepository {
     private Position withState(Position p,Map<String,BigDecimal> frozen,String issue) {
         BigDecimal f=frozen.getOrDefault(p.fundCode(),SimulationAccounting.ZERO);
         // 结算快照的可用份额已排除未到可用日的批次；此处再扣掉快照之后新下的待确认卖出冻结。
-        return new Position(p.fundCode(),p.fundName(),p.shares(),f,issue==null ? p.availableShares().subtract(f).max(BigDecimal.ZERO) : BigDecimal.ZERO,
+        return new Position(p.fundCode(),p.fundName(),p.shares(),f,
+                SimulationAccounting.sellableShares(p.shares(),p.availableShares(),f,issue),
                 p.cost(),p.marketValue(),p.holdingGain(),p.holdingGainRate(),p.realizedGain(),p.dividendGain(),p.receivableDividend(),
                 p.paidDividend(),p.cumulativeGain(),p.dailyGain(),p.totalBuy(),p.totalSell(),p.unitNav(),p.navDate(),issue,
                 p.estimatedShares(),p.openingDate());

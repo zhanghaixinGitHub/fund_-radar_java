@@ -31,6 +31,89 @@ class HoldingAdvicePolicyTests {
         return root;
     }
     private ObjectNode decide(ObjectNode p,ObjectNode r,ObjectNode v) {return policy.decide("123456",p,r,v,json.nullNode(),now);}
+
+    private ObjectNode estimatedChipRating() throws Exception {
+        var value=rating().put("fundCode","008888").put("score","60.7")
+                .put("summary","五项综合评分。估算分。跟踪质量沿用 2026-08-31 实测。"
+                        +"当期实测占 10%，历史沿用占 25%，默认估算占 65%。");
+        value.putObject("scoreCoverage").put("pointWeight","10").put("intervalWeight","0")
+                .put("missingWeight","90").put("pointDimensions",1).put("intervalDimensions",0);
+        return value;
+    }
+    private ObjectNode dailyChip(ObjectNode value) throws Exception {
+        return policy.decide("008888",personal(),value,review("UP","UP").put("fundCode","008888"),
+                json.nullNode(),now,true);
+    }
+    @Test void dailyChipDisclosesCarriedAndDefaultWeightsWithoutChangingScore() throws Exception {
+        var value=estimatedChipRating();
+        var original=value.deepCopy();
+        var result=dailyChip(value);
+        assertEquals(original,value);
+        assertEquals("HOLD",result.path("decision").asText());
+        assertEquals("QUALIFIED",result.path("adviceState").asText());
+        assertEquals(value.path("summary").asText(),result.path("qualityAssessment").asText());
+        assertTrue(result.path("facts").toString().contains("估算分60.7"));
+        assertFalse(result.path("facts").toString().contains("总分"));
+        assertTrue(result.path("missingOptionalFactors").toString().contains("尚缺当期实测"));
+        assertFalse(result.path("missingOptionalFactors").toString().contains("缺本期有效评分"));
+    }
+    @Test void dailyChipRejectsZeroMeasuredOrInconsistentCoverage() throws Exception {
+        for(String[] weights:new String[][]{{"0","0","100"},{"-5","0","105"},{"101","0","-1"},
+                {"10","1","89"},{"10","0","91"},{"25","0","75"},{"--","0","90"}}) {
+            var value=estimatedChipRating();
+            ((ObjectNode)value.path("scoreCoverage")).put("pointWeight",weights[0])
+                    .put("intervalWeight",weights[1]).put("missingWeight",weights[2]);
+            var result=dailyChip(value);
+            assertEquals("AVOID",result.path("decision").asText());
+            assertTrue(result.path("missingOptionalFactors").toString().contains("缺本期有效评分"));
+            assertFalse(result.path("facts").toString().contains("60.7"));
+            assertFalse(result.path("qualityAssessment").asText().contains("估算分"));
+        }
+        var missing=estimatedChipRating();
+        ((ObjectNode)missing.path("scoreCoverage")).remove("missingWeight");
+        assertTrue(dailyChip(missing).path("missingOptionalFactors").toString().contains("缺本期有效评分"));
+    }
+    @Test void dailyChipNeverTreatsAnUnverifiedBreakdownAsComplete() throws Exception {
+        for(String summary:List.of("五项综合评分。","五项综合评分。估算分。",
+                "估算分。当期实测占 10%，历史沿用占 25%，默认估算占 60%。")) {
+            var result=dailyChip(estimatedChipRating().put("summary",summary));
+            assertTrue(result.path("missingOptionalFactors").toString().contains("缺本期有效评分"));
+        }
+    }
+    @Test void dailyChipDoesNotDowngradeMissingCoverageToLegacyTotal() throws Exception {
+        for(boolean explicitNull:List.of(false,true)) {
+            var input=estimatedChipRating();
+            if(explicitNull) input.putNull("scoreCoverage");
+            else input.remove("scoreCoverage");
+            var result=dailyChip(input);
+            assertTrue(result.path("missingOptionalFactors").toString().contains("缺本期有效评分"));
+            assertFalse(result.path("facts").toString().contains("60.7"));
+            assertFalse(result.path("qualityAssessment").asText().contains("估算分"));
+        }
+    }
+    @Test void dailyChipPreservesThreeQuartersMeasuredAndOneQuarterCarried() throws Exception {
+        var input=estimatedChipRating().put("summary","五项综合评分。估算分。当期实测占 75%，历史沿用占 25%，默认估算占 0%。");
+        ((ObjectNode)input.path("scoreCoverage")).put("pointWeight","75").put("missingWeight","25")
+                .put("pointDimensions",4);
+        var result=dailyChip(input);
+        assertEquals(input.path("summary"),result.path("qualityAssessment"));
+        assertTrue(result.path("facts").toString().contains("估算分60.7"));
+        assertFalse(result.path("facts").toString().contains("总分"));
+    }
+    @Test void fullChipLegacyAndOtherContractsKeepTheirOriginalRules() throws Exception {
+        var full=estimatedChipRating().put("summary","五项综合评分。五项均采用当期数据。"
+                +"当期实测占 100%，历史沿用占 0%，默认估算占 0%。");
+        ((ObjectNode)full.path("scoreCoverage")).put("pointWeight","100").put("missingWeight","0")
+                .put("pointDimensions",5);
+        assertTrue(dailyChip(full).path("facts").toString().contains("总分60.7"));
+        var legacy=rating().put("fundCode","008888");
+        assertTrue(dailyChip(legacy).path("facts").toString().contains("总分70"));
+        var other=estimatedChipRating().put("fundCode","123456");
+        assertTrue(policy.decide("123456",personal(),other,review("UP","UP"),json.nullNode(),now,true)
+                .path("facts").toString().contains("总分60.7"));
+        assertTrue(policy.decide("008888",personal(),estimatedChipRating(),review("UP","UP").put("fundCode","008888"),
+                json.nullNode(),now).path("facts").toString().contains("总分60.7"));
+    }
     @Test void confirmedFundingDateArrayMatchesIsoDate() throws Exception {
         var iso=personal();var input=(ObjectNode)iso.path("funding").path("input");
         input.put("requiredAmount","10000").put("useDate","2027-01-31");

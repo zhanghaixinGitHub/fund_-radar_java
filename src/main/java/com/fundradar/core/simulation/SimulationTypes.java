@@ -19,9 +19,19 @@ public final class SimulationTypes {
                       LocalDate announcedOn, String revision) {}
     public record Dividend(String eventKey, LocalDate recordDate, LocalDate exDate, LocalDate payDate,
                            @JsonFormat(shape=JsonFormat.Shape.STRING) BigDecimal cashPerUnit, boolean implemented, String revision) {}
+    /** 只适用于模拟账本指定份额和日期范围的除息核对凭证，不是历史分红全量核验时间。 */
+    public record SimulationDividendCoverage(String fundCode, LocalDate startDate, LocalDate endDate,
+                                             Instant observedAt, String evidenceSha256, String basis) {}
     public record Market(String fundCode, String fundName, boolean supported, String reason, String source,
                          List<Nav> navs, List<Dividend> dividends, Instant dividendsVerifiedAt,
-                         String refreshStatus, String refreshMessage) {}
+                         String refreshStatus, String refreshMessage, SimulationDividendCoverage dividendCoverage) {
+        public Market(String fundCode, String fundName, boolean supported, String reason, String source,
+                      List<Nav> navs, List<Dividend> dividends, Instant dividendsVerifiedAt,
+                      String refreshStatus, String refreshMessage) {
+            this(fundCode, fundName, supported, reason, source, navs, dividends, dividendsVerifiedAt,
+                    refreshStatus, refreshMessage, null);
+        }
+    }
     /** 单档赎回费率区间；minDays 含当天，maxDays 为空表示无上限（最高档）。 */
     public record FeeBand(int minDays, Integer maxDays, @JsonFormat(shape=JsonFormat.Shape.STRING) BigDecimal rate) {}
     /** 单基金费率表：purchaseRate 为申购费率（无规则时为零），redeem 为按持有自然天数的赎回分档。 */

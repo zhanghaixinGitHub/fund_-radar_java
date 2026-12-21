@@ -11,8 +11,15 @@ import static com.fundradar.core.simulation.SimulationTypes.*;
  *  订单按净值公布即确认（不再等待确认日），申赎费用按订单规则版本计收。 */
 public final class SimulationAccounting {
     public static final BigDecimal ZERO = BigDecimal.ZERO.setScale(8);
+    private static final String EX_DATE_BASIS = "TS_EX_DATE_RECONCILIATION_V1";
     private SimulationAccounting() {}
     public static BigDecimal precise(BigDecimal value) { return value.setScale(8,RoundingMode.HALF_UP); }
+    /** 结算快照已排除未到可用日的批次。只扣一次实时待卖，不再扣快照中的旧冻结数。 */
+    public static BigDecimal sellableShares(BigDecimal total, BigDecimal available, BigDecimal pendingSell, String issue) {
+        if (issue!=null || total==null || available==null || pendingSell==null
+                || available.signum()<0 || available.compareTo(total)>0 || pendingSell.signum()<0) return BigDecimal.ZERO;
+        return available.subtract(pendingSell).max(BigDecimal.ZERO);
+    }
     private static BigDecimal money(BigDecimal value) { return value.setScale(2,RoundingMode.HALF_UP); }
     /** 单个买入批次；确认日用于赎回费持有天数分档，可用日用于限制卖出（份额 T+1 交易日可用）。 */
     private static class Lot {
@@ -85,8 +92,10 @@ public final class SimulationAccounting {
             }
             return pending(code,name,input);
         }
-        if (market.dividendsVerifiedAt()==null) throw invalid("分红资料尚未核验，暂不确认交易和收益。");
-        if (market.dividendsVerifiedAt().atZone(SimulationCalendar.ZONE).toLocalDate().isBefore(navs.lastKey())) {
+        var verified = market.dividendsVerifiedAt();
+        if ((verified == null || verified.atZone(SimulationCalendar.ZONE).toLocalDate().isBefore(navs.lastKey()))
+                && !coveredForSimulation(code, market, navs, first, today, calendar)) {
+            if (verified == null) throw invalid("分红资料尚未核验，暂不确认交易和收益。");
             throw invalid("分红核验日期早于最新净值，等待后台更新后结算。");
         }
         var applied = new ArrayList<Order>();
@@ -255,6 +264,39 @@ public final class SimulationAccounting {
         if (position.cumulativeGain().subtract(cashIdentity).abs()
                 .compareTo(new BigDecimal("0.00000001"))>0) throw invalid("账务核对未通过，停止发布估值。");
         return new Calculation(position,executions,daily,new ArrayList<>(entitlements.values()));
+    }
+
+    /**
+     * Python 已核实除息原件、授权、完整性和摘要。这里只在原核验不足时检查凭证与实际重放区间，
+     * 不写入或扩展分红水位，不用空表、净值相同或过期凭证单独放行。
+     */
+    private static boolean coveredForSimulation(String code, Market market, NavigableMap<LocalDate, Nav> navs,
+                                                 LocalDate first, LocalDate today, SimulationCalendar calendar) {
+        var proof = market.dividendCoverage();
+        LocalDate last = navs.lastKey();
+        if (proof == null || !market.supported() || market.reason() != null
+                || !"TUSHARE_PRO_FUND".equals(market.source())
+                || !"INTERVAL_VERIFIED".equals(market.refreshStatus())
+                || !EX_DATE_BASIS.equals(market.refreshMessage()) || !EX_DATE_BASIS.equals(proof.basis())
+                || code == null || !code.matches("[0-9]{6}") || !code.equals(market.fundCode())
+                || !code.equals(proof.fundCode()) || market.dividends() == null || !market.dividends().isEmpty()
+                || proof.startDate() == null || proof.startDate().isAfter(first) || !last.equals(proof.endDate())
+                || proof.observedAt() == null || proof.evidenceSha256() == null
+                || !proof.evidenceSha256().matches("[0-9a-f]{64}")) return false;
+        LocalDate observed = proof.observedAt().atZone(SimulationCalendar.ZONE).toLocalDate();
+        if (observed.isBefore(last) || observed.isAfter(today)) return false;
+        for (var nav : market.navs()) {
+            LocalDate day = nav.navDate();
+            if (day.isBefore(first) || day.isAfter(last)) continue;
+            if (nav.announcedOn() == null || nav.announcedOn().isBefore(day) || nav.announcedOn().isAfter(observed)
+                    || nav.unitNav() == null || nav.unitNav().signum() <= 0 || nav.accumulatedNav() == null
+                    || nav.unitNav().compareTo(nav.accumulatedNav()) != 0) return false;
+        }
+        // 模拟交易日仅是交叉核对下限。缺一日就待查，不能代境外份额判断是否停估。
+        for (LocalDate day = first; day.isBefore(last); day = day.plusDays(1)) {
+            if (calendar.isSession(day) && !navs.containsKey(day)) return false;
+        }
+        return true;
     }
 
     private static List<Dividend> canonicalDividends(List<Dividend> input, LocalDate first, LocalDate last) {

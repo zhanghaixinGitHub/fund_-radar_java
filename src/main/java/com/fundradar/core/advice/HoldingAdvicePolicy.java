@@ -8,6 +8,7 @@ import org.springframework.stereotype.Component;
 import java.math.BigDecimal;
 import java.time.*;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** 当前持仓的分问题判断，不对缺失周期重新分配权重，也不按总分推导买卖。 */
 @Component
@@ -15,6 +16,8 @@ public class HoldingAdvicePolicy {
     public static final String PREVIOUS_VERSION="HOLDING_ADVICE_V4_EVIDENCE";
     public static final String VERSION="HOLDING_ADVICE_V5_PERSONAL";
     private static final ZoneId ZONE=ZoneId.of("Asia/Shanghai");
+    private static final Pattern CHIP_WEIGHTS=Pattern.compile(
+            "当期实测占\\s*([0-9]{1,3})%，历史沿用占\\s*([0-9]{1,3})%，默认估算占\\s*([0-9]{1,3})%");
     private static final String REVIEW_REDUCTION="如果芯片指数和底层ETF净值继续同向走弱、多数芯片股仍下跌，同时新披露确认重仓公司回款继续转差或重要订单延期，且五日和二十日仍偏跌，就重新评估减仓。若先触及自己的亏损限制，优先复核持仓。";
     private final ObjectMapper json;
     public HoldingAdvicePolicy(ObjectMapper json) {this.json=json;}
@@ -66,6 +69,12 @@ public class HoldingAdvicePolicy {
         boolean ratingCurrent=code.equals(rating.path("fundCode").asText())
                 && ratedOn!=null && !ratedOn.isAfter(today) && future(rating.path("validUntil").asText(),now)
                 && (!dailyReference || !ratedOn.isBefore(today.withDayOfMonth(1).minusMonths(1)));
+        boolean chipEstimated=false;
+        if(ratingCurrent && dailyReference && "008888".equals(code)) {
+            var coverage=chipCoverage(rating);
+            ratingCurrent=coverage!=ChipCoverage.INVALID;
+            chipEstimated=coverage==ChipCoverage.ESTIMATED;
+        }
         boolean ratingUsable=ratingCurrent
                 && Set.of("SCORED","RATED").contains(rating.path("status").asText())
                 && number(rating,"score").isPresent();
@@ -74,7 +83,8 @@ public class HoldingAdvicePolicy {
             missing.add(dailyReference ? "缺本期有效评分，尚不能确认基金质量。"
                     : "完整有效评分尚未具备，不能确认基金质量依据；旧期或部分评分仅供参考。");
         if(ratingUsable) {
-            result.withArray("facts").add("评分考察日为"+ratingDate+"，总分"+rating.path("score").asText()+"；分数不直接代表买卖时机。");
+            result.withArray("facts").add("评分考察日为"+ratingDate+(chipEstimated?"，估算分":"，总分")
+                    +rating.path("score").asText()+"；分数不直接代表买卖时机。");
             for(var dimension:rating.path("dimensions")) {
                 // 正式评分说明含计算方法，日常建议只展示同批次业务结论；原文留在快照。
                 String explanation=dimension.path("assessment").path("conclusion").asText("");
@@ -179,6 +189,7 @@ public class HoldingAdvicePolicy {
         }
         String quality=ratingUsable?(qualityParts.isEmpty()?"已读取有效评分；分项业务解释尚不完整，总分不直接决定买卖。":String.join("；",qualityParts))
                 :partial==null?"基金质量依据尚不足。":partial.assessment();
+        if(ratingUsable && chipEstimated) quality=rating.path("summary").asText();
         String timing="五日或二十日依据不足，暂不形成操作判断。";
         String action=null,summary="资料尚不足，暂不形成综合建议。";
         boolean estimatedMedium="ESTIMATED_OUTLOOK".equals(active.getOrDefault("T20_V1",json.createObjectNode())
@@ -275,6 +286,7 @@ public class HoldingAdvicePolicy {
         }
         if(dailyReference && held) {
             if(partial!=null) missing.add(partial.gap());
+            if(ratingUsable && chipEstimated) missing.add("估算分包含历史沿用或默认估算，部分分项尚缺当期实测资料。");
             if(safePosition)
                 addUnique(result,"facts","当前持有"+position.path("shares").asText()+"份，最近已核实的持仓净值日期为"+navDate+"。");
             for(String horizon:List.of("T1","T5_V1","T20_V1","M6_V1"))
@@ -283,7 +295,7 @@ public class HoldingAdvicePolicy {
             for(var item:diagnosis.path("items"))
                 if("INSUFFICIENT".equals(item.path("verdict").asText()))
                     addUnique(result,"missingOptionalFactors",diagnosisLabel(item.path("item").asText())+"的补充诊断资料不足。");
-            if(!ratingUsable)
+            if(!ratingUsable || chipEstimated)
                 addUnique(result,"reassessmentConditions","当期缺失评分补齐，或新资料改变已核实分项时，重评基金质量和持仓判断。");
             if(action==null) {
                 action="AVOID";
@@ -377,6 +389,32 @@ public class HoldingAdvicePolicy {
         return true;
     }
     private record ReferenceRating(String assessment,String gap) {}
+
+    private enum ChipCoverage { INVALID, ESTIMATED, MEASURED }
+
+    /** 五项评分的未实测权重包括沿用和默认。只核发布数据是否一致，不在建议端重算分数。 */
+    private static ChipCoverage chipCoverage(JsonNode rating) {
+        String summary=rating.path("summary").asText("");
+        // 仅旧版无明细且没有估算或权重说明的评分沿用原有口径。
+        if(!rating.has("scoreCoverage") && !summary.contains("估算分") && !summary.contains("当期实测占"))
+            return ChipCoverage.MEASURED;
+        var coverage=rating.path("scoreCoverage");
+        var measured=number(coverage,"pointWeight").orElse(BigDecimal.ZERO);
+        var missing=number(coverage,"missingWeight").orElse(BigDecimal.valueOf(-1));
+        var interval=number(coverage,"intervalWeight");
+        if(measured.signum()<=0 || measured.compareTo(BigDecimal.valueOf(100))>0
+                || missing.signum()<0 || interval.isEmpty() || interval.get().signum()!=0
+                || measured.add(missing).compareTo(BigDecimal.valueOf(100))!=0) return ChipCoverage.INVALID;
+        var weights=CHIP_WEIGHTS.matcher(summary);
+        boolean estimate=missing.signum()>0;
+        if(estimate!=summary.contains("估算分")) return ChipCoverage.INVALID;
+        if(!weights.find()) return estimate || summary.contains("当期实测占") ? ChipCoverage.INVALID : ChipCoverage.MEASURED;
+        int current=Integer.parseInt(weights.group(1));
+        int unmeasured=Integer.parseInt(weights.group(2))+Integer.parseInt(weights.group(3));
+        if(measured.compareTo(BigDecimal.valueOf(current))!=0 || current+unmeasured!=100 || weights.find())
+            return ChipCoverage.INVALID;
+        return estimate ? ChipCoverage.ESTIMATED : ChipCoverage.MEASURED;
+    }
 
     private ReferenceRating partialRating(JsonNode rating,ObjectNode result) {
         if(!"PARTIAL".equals(rating.path("status").asText())) return null;
