@@ -40,6 +40,10 @@ public class HoldingAdviceService {
         return generateFor(user,code,false);
     }
     public JsonNode generateFor(UUID user,String code,boolean dailyReference) {
+        return generateFor(user,code,dailyReference,false);
+    }
+    public JsonNode generateFor(UUID user,String code,boolean dailyReference,boolean alipayEstimate) {
+        HoldingAdvicePolicy.checkAlipayEstimate(code,dailyReference,alipayEstimate);
         boolean permitted=db.sql("""
             SELECT EXISTS(SELECT 1 FROM user_account a WHERE a.user_id=:u AND a.status='ACTIVE'
             AND (a.role='SYSTEM_ADMIN' OR (SELECT count(DISTINCT rp.permission_code) FROM role_permission rp
@@ -65,7 +69,7 @@ public class HoldingAdviceService {
             if(!(diagnosis instanceof ObjectNode)) diagnosis=json.createObjectNode();
             ((ObjectNode)diagnosis).set("disclosedOverlap",disclosedOverlap(code,before));
         }
-        var report=policy.decide(code,before,rating,review,diagnosis,clock.instant(),dailyReference);
+        var report=policy.decide(code,before,rating,review,diagnosis,clock.instant(),dailyReference,alipayEstimate);
         for(String error:errors) report.withArray("missingOptionalFactors").add(error);
         if(!errors.isEmpty() && report.hasNonNull("decision")) report.put("adviceState","QUALIFIED");
         if(!errors.isEmpty() && rating.isNull() && review.isNull() && !report.hasNonNull("decision")) {
@@ -97,8 +101,11 @@ public class HoldingAdviceService {
                 .param("at",Timestamp.from(Instant.parse(report.path("generatedAt").asText()))).param("v",HoldingAdvicePolicy.VERSION)
                 .param("status",report.path("generationStatus").asText()).param("action",report.path("decision").isNull()?null:report.path("decision").asText(),java.sql.Types.VARCHAR)
                 .param("input",inputHash).param("hash",contentHash).param("payload",report.toString()).update();
-            return decode(db.sql("SELECT payload::text FROM portfolio_decision_report WHERE user_id=:u AND fund_code=:c AND input_hash=:hash")
+            var saved=decode(db.sql("SELECT payload::text FROM portfolio_decision_report WHERE user_id=:u AND fund_code=:c AND input_hash=:hash")
                 .param("u",user).param("c",code).param("hash",inputHash).query(String.class).single());
+            if(!matchesAlipayEstimate(saved,code,alipayEstimate))
+                throw new IllegalStateException("建议读回的支付宝估算说明与生成条件不一致。");
+            return saved;
         });
     }
     public JsonNode latest(String code) {
@@ -116,6 +123,11 @@ public class HoldingAdviceService {
     private JsonNode currentInputApplicability(JsonNode saved,UUID user,String code) {
         ObjectNode view=(ObjectNode)applicability(saved,user,code);
         if("CURRENT".equals(view.path("applicability").asText())) {
+            if(!matchesAlipayEstimate(saved,code,saved.path("alipayEstimate").asBoolean(false))) {
+                view.put("applicability","UNVERIFIED");
+                view.put("applicabilityMessage","支付宝估算说明与已存建议不一致，请重新核对。");
+                return view;
+            }
             try {
                 if(!saved.path("ratingSnapshot").equals(client.rating(code))
                     || !saved.path("predictionSnapshot").equals(currentPrediction(code))) {
@@ -126,6 +138,19 @@ public class HoldingAdviceService {
             }
         }
         return view;
+    }
+    private static boolean matchesAlipayEstimate(JsonNode saved,String code,boolean expected) {
+        int notices=0;
+        for(var item:saved.path("missingOptionalFactors"))
+            if(HoldingAdvicePolicy.ALIPAY_ESTIMATE_NOTICE.equals(item.textValue())) notices++;
+        if(!expected) return !saved.has("alipayEstimate") && notices==0;
+        if(!"008888".equals(code) || !code.equals(saved.path("fundCode").asText())
+                || !saved.path("alipayEstimate").isBoolean() || !saved.path("alipayEstimate").booleanValue()
+                || !saved.path("dailyReferenceAdvice").booleanValue()
+                || !saved.path("missingOptionalFactors").isArray() || notices!=1) return false;
+        String state=saved.path("adviceState").asText();
+        return saved.hasNonNull("decision") ? "QUALIFIED".equals(state)
+                : "INSUFFICIENT".equals(state) || "FAILED".equals(state);
     }
     private JsonNode currentPrediction(String code) {
         String path="/funds/"+code+"/review-v2/current-window";

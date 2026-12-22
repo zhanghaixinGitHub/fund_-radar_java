@@ -44,6 +44,35 @@ class HoldingAdvicePolicyTests {
         return policy.decide("008888",personal(),value,review("UP","UP").put("fundCode","008888"),
                 json.nullNode(),now,true);
     }
+    @Test void alipayEstimateOnlyQualifiesTheExistingDecision() throws Exception {
+        var forecast=review("UP","UP").put("fundCode","008888");
+        for(String horizon:List.of("T1","M6_V1")) {
+            ObjectNode row=forecast.path("periods").get(0).deepCopy();
+            forecast.withArray("periods").add(row.put("horizonId",horizon));
+        }
+        var holding=personal();
+        var score=rating().put("fundCode","008888");
+        var verified=policy.decide("008888",holding,score,forecast,json.nullNode(),now,true);
+        var estimate=policy.decide("008888",holding,score,forecast,json.nullNode(),now,true,true);
+        assertEquals("READY",verified.path("adviceState").asText(),verified.path("missingOptionalFactors").toString());
+        assertFalse(verified.has("alipayEstimate"));
+        assertTrue(estimate.path("alipayEstimate").booleanValue());
+        assertEquals("QUALIFIED",estimate.path("adviceState").asText());
+        assertEquals(json.createArrayNode().add("支付宝按公开条款近似估算，仅供参考。开放状态、限额、分笔费用和实际到账须在办理时确认。"),
+                estimate.path("missingOptionalFactors"));
+        estimate.remove("alipayEstimate");
+        estimate.withArray("missingOptionalFactors").removeAll();
+        assertEquals(verified,estimate.put("adviceState","READY"));
+
+        ((ObjectNode)holding.path("position")).put("shares","0");
+        var absent=policy.decide("008888",holding,score,forecast,json.nullNode(),now,true,true);
+        assertEquals("INSUFFICIENT",absent.path("adviceState").asText());
+        assertFalse(absent.hasNonNull("decision"));
+        assertThrows(IllegalArgumentException.class,
+                ()->policy.decide("002112",holding,score,forecast,json.nullNode(),now,true,true));
+        assertThrows(IllegalArgumentException.class,
+                ()->policy.decide("008888",holding,score,forecast,json.nullNode(),now,false,true));
+    }
     @Test void dailyChipDisclosesCarriedAndDefaultWeightsWithoutChangingScore() throws Exception {
         var value=estimatedChipRating();
         var original=value.deepCopy();

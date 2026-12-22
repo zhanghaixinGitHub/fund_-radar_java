@@ -9,6 +9,21 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class InternalHoldingAdviceControllerTests {
+    @Test void alipayEstimateRequiresAuthorizedDailyChipRequest() {
+        var service=mock(HoldingAdviceService.class);var properties=new AiServiceProperties();
+        properties.setToken("test-only-token");var controller=new InternalHoldingAdviceController(service,properties);
+        var request=new MockHttpServletRequest();var owner=UUID.randomUUID();
+        assertThrows(AccessDeniedException.class,()->controller.generate(request,owner,"008888",true,true));
+        request.addHeader("X-Service-Token","test-only-token");
+        assertThrows(IllegalArgumentException.class,()->controller.generate(request,owner,"002112",true,true));
+        assertThrows(IllegalArgumentException.class,()->controller.generate(request,owner,"008888",false,true));
+        verifyNoInteractions(service);
+        controller.generate(request,owner,"008888",true,true);
+        controller.generate(request,owner,"017437",true,false);
+        verify(service).generateFor(owner,"008888",true,true);
+        verify(service).generateFor(owner,"017437",true,false);
+        verifyNoMoreInteractions(service);
+    }
     @Test void currentReadRequiresServiceTokenAndNeverGenerates() {
         var service=mock(HoldingAdviceService.class);var properties=new AiServiceProperties();
         properties.setToken("test-only-token");var controller=new InternalHoldingAdviceController(service,properties);

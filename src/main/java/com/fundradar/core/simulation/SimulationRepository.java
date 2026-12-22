@@ -286,7 +286,8 @@ public class SimulationRepository {
                 r.getInt("version"),r.getTimestamp("updated_at")==null?null:r.getTimestamp("updated_at").toInstant());
     }
     public void issue(UUID user,String code,String message,Instant now) {
-        db.sql("UPDATE sim_position SET issue=:message,updated_at=:now WHERE user_id=:user AND fund_code=:code")
+        db.sql("UPDATE sim_position SET issue=:message,updated_at=:now WHERE user_id=:user AND fund_code=:code "
+                +"AND issue IS DISTINCT FROM :message")
                 .param("message",message).param("now",ts(now)).param("user",user).param("code",code).update();
     }
     public void saveCalculation(UUID user,Calculation result,Instant now) {
@@ -305,9 +306,11 @@ public class SimulationRepository {
         for (var dividend : result.dividends()) {
             ledger(user,result.position().fundCode(),"dividend:"+dividend.eventKey(),dividend.paid() ? "DIVIDEND_PAID" : "DIVIDEND_RECEIVABLE",dividend,now);
         }
+        // 结算首查会重算全部持仓。相同结果不刷新持仓时间，但问题消除仍属于变化。
         db.sql("""
             INSERT INTO sim_position(user_id,fund_code,snapshot,updated_at,issue) VALUES (:user,:code,CAST(:data AS jsonb),:now,NULL)
             ON CONFLICT(user_id,fund_code) DO UPDATE SET snapshot=EXCLUDED.snapshot,updated_at=EXCLUDED.updated_at,issue=NULL
+            WHERE sim_position.snapshot IS DISTINCT FROM EXCLUDED.snapshot OR sim_position.issue IS NOT NULL
             """).param("user",user).param("code",result.position().fundCode()).param("data",encode(result.position())).param("now",ts(now)).update();
         if(!result.daily().isEmpty()) {
             // 曲线是可重建投影；来源撤回某日净值后不能继续混入旧点，原交易证据仍在追加流水中。
@@ -334,8 +337,10 @@ public class SimulationRepository {
                 ||previous.cost().compareTo(p.cost())!=0||previous.totalBuy().compareTo(p.totalBuy())!=0
                 ||previous.totalSell().compareTo(p.totalSell())!=0||previous.realizedGain().compareTo(p.realizedGain())!=0)
             throw new SimulationException("SIM_DATA_REVIEW","已确认份额或成本不能对齐，收益待核对。");
+        // 复查时间保存在估值状态里。只有持仓快照发生变化，才更新持仓版本时间。
         int changed=db.sql("""
-            UPDATE sim_position SET snapshot=CAST(:snapshot AS jsonb),valuation_state=CAST(:state AS jsonb),updated_at=:now
+            UPDATE sim_position SET snapshot=CAST(:snapshot AS jsonb),valuation_state=CAST(:state AS jsonb),
+                updated_at=CASE WHEN snapshot IS DISTINCT FROM CAST(:snapshot AS jsonb) THEN :now ELSE updated_at END
             WHERE user_id=:user AND fund_code=:code
             """).param("snapshot",encode(p)).param("state",encode(state)).param("now",ts(now))
                 .param("user",user).param("code",p.fundCode()).update();

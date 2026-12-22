@@ -15,6 +15,7 @@ import java.util.regex.Pattern;
 public class HoldingAdvicePolicy {
     public static final String PREVIOUS_VERSION="HOLDING_ADVICE_V4_EVIDENCE";
     public static final String VERSION="HOLDING_ADVICE_V5_PERSONAL";
+    static final String ALIPAY_ESTIMATE_NOTICE="支付宝按公开条款近似估算，仅供参考。开放状态、限额、分笔费用和实际到账须在办理时确认。";
     private static final ZoneId ZONE=ZoneId.of("Asia/Shanghai");
     private static final Pattern CHIP_WEIGHTS=Pattern.compile(
             "当期实测占\\s*([0-9]{1,3})%，历史沿用占\\s*([0-9]{1,3})%，默认估算占\\s*([0-9]{1,3})%");
@@ -49,6 +50,17 @@ public class HoldingAdvicePolicy {
 
     public ObjectNode decide(String code,JsonNode personal,JsonNode rating,JsonNode review,JsonNode diagnosis,
                              Instant now,boolean dailyReference) {
+        return decide(code,personal,rating,review,diagnosis,now,dailyReference,false);
+    }
+
+    static void checkAlipayEstimate(String code,boolean dailyReference,boolean alipayEstimate) {
+        if(alipayEstimate && (!dailyReference || !"008888".equals(code)))
+            throw new IllegalArgumentException("支付宝估算仅适用于 008888 的每日参考建议。");
+    }
+
+    public ObjectNode decide(String code,JsonNode personal,JsonNode rating,JsonNode review,JsonNode diagnosis,
+                             Instant now,boolean dailyReference,boolean alipayEstimate) {
+        checkAlipayEstimate(code,dailyReference,alipayEstimate);
         var result=json.createObjectNode();
         result.put("strategyVersion",VERSION);result.put("generationStatus","SUCCEEDED");
         if(dailyReference) result.put("dailyReferenceAdvice",true);
@@ -367,6 +379,11 @@ public class HoldingAdvicePolicy {
             if(reviewedEvidence.path("recentEvents").isArray())
                 brief.set("recentEvents",reviewedEvidence.path("recentEvents"));
             addUnique(result,"reassessmentConditions",reconsider);
+        }
+        // 渠道估算只标明证据限制，不参与操作判断，也不在单列理由中重复展示。
+        if(alipayEstimate) {
+            result.put("alipayEstimate",true);
+            addUnique(result,"missingOptionalFactors",ALIPAY_ESTIMATE_NOTICE);
         }
         if(action!=null) { result.put("decision",action);result.put("adviceState",missing.isEmpty() && !pendingBaseNav?"READY":"QUALIFIED"); }
         result.put("summary",summary);result.put("qualityAssessment",quality);result.put("timingAssessment",timing);

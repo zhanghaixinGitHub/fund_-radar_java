@@ -10,6 +10,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -17,6 +18,58 @@ import static org.mockito.ArgumentMatchers.*;
 class HoldingAdviceServiceTests {
     private final ObjectMapper json=new ObjectMapper();
     private final UUID owner=UUID.randomUUID();
+    @SuppressWarnings("unchecked")
+    @Test void alipayEstimateSeparatesInputVersionsAndIsVerifiedOnReuseAndReadback() throws Exception {
+        var db=mock(JdbcClient.class);var statement=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+        when(db.sql(anyString())).thenReturn(statement);
+        var allowed=mock(JdbcClient.MappedQuerySpec.class);when(allowed.single()).thenReturn(true);
+        when(statement.query(Boolean.class)).thenReturn(allowed);
+        var account=mock(JdbcClient.MappedQuerySpec.class);when(account.single()).thenReturn(owner);
+        when(statement.query(UUID.class)).thenReturn(account);
+        when(statement.query(any(org.springframework.jdbc.core.RowMapper.class))).thenReturn(mock(JdbcClient.MappedQuerySpec.class));
+        var saved=new AtomicReference<String>();
+        var query=mock(JdbcClient.MappedQuerySpec.class);when(statement.query(String.class)).thenReturn(query);
+        when(query.single()).thenAnswer(call->saved.get());
+        when(query.optional()).thenAnswer(call->Optional.of(saved.get()));
+        doAnswer(call->{saved.set(call.getArgument(1));return statement;}).when(statement).param(eq("payload"),anyString());
+        var tx=mock(TransactionTemplate.class);
+        when(tx.execute(any())).thenAnswer(call -> ((TransactionCallback<?>)call.getArgument(0)).doInTransaction(null));
+        var client=mock(MultiPredictionClient.class);when(client.rating("008888")).thenReturn(json.nullNode());
+        var holding=json.readTree("""
+            {"position":{"shares":"100","availableShares":"100","navDate":"2026-11-13"},"orders":[],"plans":[]}
+            """);
+        var service=new HoldingAdviceService(db,json,client,mock(DiagnosisClient.class),new HoldingAdvicePolicy(json),
+                mock(DecisionServiceV2.class),tx,Clock.fixed(Instant.parse("2026-11-16T09:00:00Z"),ZoneOffset.UTC)) {
+            @Override JsonNode personal(UUID user,String code) {return holding;}
+        };
+        assertThrows(IllegalArgumentException.class,()->service.generateFor(owner,"017437",true,true));
+        verifyNoInteractions(db,client);
+        var plain=service.generateFor(owner,"008888",true);
+        assertFalse(plain.has("alipayEstimate"));
+        var estimate=service.generateFor(owner,"008888",true,true);
+        assertTrue(estimate.path("alipayEstimate").booleanValue());
+        assertEquals("QUALIFIED",estimate.path("adviceState").asText());
+        service.generateFor(owner,"008888",true,true);
+        var hashes=org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(statement,times(3)).param(eq("input"),hashes.capture());
+        assertNotEquals(hashes.getAllValues().get(0),hashes.getAllValues().get(1));
+        assertEquals(hashes.getAllValues().get(1),hashes.getAllValues().get(2));
+        assertEquals("CURRENT",service.currentFor(owner,"008888").path("applicability").asText());
+        for(String fault:List.of("state","missing","duplicate","marker","daily")) {
+            com.fasterxml.jackson.databind.node.ObjectNode broken=estimate.deepCopy();
+            switch(fault) {
+                case "state" -> broken.put("adviceState","READY");
+                case "missing" -> broken.withArray("missingOptionalFactors").removeAll();
+                case "duplicate" -> broken.withArray("missingOptionalFactors").add(HoldingAdvicePolicy.ALIPAY_ESTIMATE_NOTICE);
+                case "marker" -> broken.remove("alipayEstimate");
+                default -> broken.put("dailyReferenceAdvice",false);
+            }
+            saved.set(broken.toString());
+            assertEquals("UNVERIFIED",service.currentFor(owner,"008888").path("applicability").asText(),fault);
+        }
+        when(query.single()).thenReturn(plain.toString());
+        assertThrows(IllegalStateException.class,()->service.generateFor(owner,"008888",true,true));
+    }
     @SuppressWarnings("unchecked")
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"rating","prediction"})
