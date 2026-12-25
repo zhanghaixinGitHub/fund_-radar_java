@@ -69,16 +69,14 @@ public class HoldingAdviceService {
             if(!(diagnosis instanceof ObjectNode)) diagnosis=json.createObjectNode();
             ((ObjectNode)diagnosis).set("disclosedOverlap",disclosedOverlap(code,before));
         }
-        var report=policy.decide(code,before,rating,review,diagnosis,clock.instant(),dailyReference,alipayEstimate);
+        var report=HoldingAdviceInputs.decide(policy,code,before,rating,review,diagnosis,clock.instant(),
+                dailyReference,alipayEstimate);
         for(String error:errors) report.withArray("missingOptionalFactors").add(error);
         if(!errors.isEmpty() && report.hasNonNull("decision")) report.put("adviceState","QUALIFIED");
         if(!errors.isEmpty() && rating.isNull() && review.isNull() && !report.hasNonNull("decision")) {
             report.put("generationStatus","FAILED");report.put("adviceState","FAILED");
             report.putNull("decision");report.put("summary","本次资料读取失败，原建议仍保留，可稍后重试。");
         }
-        report.set("personalSnapshot",before);report.set("ratingSnapshot",rating);
-        report.set("predictionSnapshot",review);report.set("diagnosisSnapshot",diagnosis);
-        report.set("positionSnapshot",before.path("position"));
         // 内容身份包括业务日，不靠可变生成时刻制造不同版本；同日同输入复用原报告。
         report.put("assessmentDate",clock.instant().atZone(ZoneId.of("Asia/Shanghai")).toLocalDate().toString());
         String inputHash=DecisionServiceV2.stableHash(report);
@@ -153,15 +151,7 @@ public class HoldingAdviceService {
                 : "INSUFFICIENT".equals(state) || "FAILED".equals(state);
     }
     private JsonNode currentPrediction(String code) {
-        String path="/funds/"+code+"/review-v2/current-window";
-        var forecast=client.get(HoldingAdvicePolicy.usesSingleColumnAdvice(code)?path+"?include_advice=true":path);
-        if(forecast==null || !code.equals(forecast.path("fundCode").asText())
-                || !forecast.path("window").isObject() || !(forecast.path("review") instanceof ObjectNode review)
-                || !code.equals(review.path("fundCode").asText())) return json.nullNode();
-        var snapshot=review.deepCopy();
-        snapshot.set("currentForecastWindow",forecast.path("window"));
-        if(forecast.path("adviceEvidence").isObject()) snapshot.set("adviceEvidence",forecast.path("adviceEvidence"));
-        return snapshot;
+        return HoldingAdviceInputs.currentPrediction(code,client,json);
     }
     private static boolean usesEstimatedPeriod(JsonNode review) {
         for(var period:review.path("periods"))

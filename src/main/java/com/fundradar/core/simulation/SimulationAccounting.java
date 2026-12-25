@@ -2,6 +2,10 @@ package com.fundradar.core.simulation;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
@@ -12,6 +16,8 @@ import static com.fundradar.core.simulation.SimulationTypes.*;
 public final class SimulationAccounting {
     public static final BigDecimal ZERO = BigDecimal.ZERO.setScale(8);
     private static final String EX_DATE_BASIS = "TS_EX_DATE_RECONCILIATION_V1";
+    private static final String EID_BASIS = "CSRC_EID_008888_INTERVAL_V1";
+    private static final String EID_SOURCE = "CSRC_EID_008888";
     private SimulationAccounting() {}
     public static BigDecimal precise(BigDecimal value) { return value.setScale(8,RoundingMode.HALF_UP); }
     /** 结算快照已排除未到可用日的批次。只扣一次实时待卖，不再扣快照中的旧冻结数。 */
@@ -54,17 +60,27 @@ public final class SimulationAccounting {
     public static Calculation calculate(String code, String name, List<Order> input, Market market,
                                         SimulationCalendar calendar, LocalDate today, Map<String,FeeSchedule> fees,
                                         OpeningBalance opening) {
-        return calculate(code,name,input,market,calendar,today,fees,opening,false);
+        return calculate(code,name,input,market,calendar,today,fees,opening,false,null);
+    }
+    static Calculation calculate(String code, String name, List<Order> input, Market market,
+                                 SimulationCalendar calendar, Instant now, Map<String,FeeSchedule> fees,
+                                 OpeningBalance opening) {
+        return calculate(code,name,input,market,calendar,calendar.today(now),fees,opening,false,now);
     }
     /** 收益更新只重放已确认成交证据。待确认订单不参与，不能因为净值已公布就被确认。 */
     public static Valuation valueConfirmed(String code,String name,List<Order> input,Market market,
                                            SimulationCalendar calendar,LocalDate today,OpeningBalance opening) {
-        var value=calculate(code,name,input,market,calendar,today,Map.of(),opening,true);
+        var value=calculate(code,name,input,market,calendar,today,Map.of(),opening,true,null);
+        return new Valuation(value.position(),value.daily());
+    }
+    static Valuation valueConfirmed(String code,String name,List<Order> input,Market market,
+                                    SimulationCalendar calendar,Instant now,OpeningBalance opening) {
+        var value=calculate(code,name,input,market,calendar,calendar.today(now),Map.of(),opening,true,now);
         return new Valuation(value.position(),value.daily());
     }
     private static Calculation calculate(String code,String name,List<Order> input,Market market,
                                           SimulationCalendar calendar,LocalDate today,Map<String,FeeSchedule> fees,
-                                          OpeningBalance opening,boolean valuationOnly) {
+                                          OpeningBalance opening,boolean valuationOnly,Instant asOf) {
         List<Order> orders = input.stream().filter(o -> valuationOnly ? "CONFIRMED".equals(o.status()) : !o.status().equals("CANCELLED"))
                 .sorted(Comparator.comparing(Order::tradeDate).thenComparing(Order::createdAt).thenComparing(Order::orderId))
                 .toList();
@@ -93,8 +109,11 @@ public final class SimulationAccounting {
             return pending(code,name,input);
         }
         var verified = market.dividendsVerifiedAt();
-        if ((verified == null || verified.atZone(SimulationCalendar.ZONE).toLocalDate().isBefore(navs.lastKey()))
-                && !coveredForSimulation(code, market, navs, first, today, calendar)) {
+        // 净值列表若缺失末日，旧水位可能恰好覆盖被截短的列表。官网区间凭证必须独立验到声明的末日。
+        boolean eidInterval = EID_BASIS.equals(market.refreshMessage())
+                || market.dividendCoverage()!=null && EID_BASIS.equals(market.dividendCoverage().basis());
+        if ((eidInterval || verified == null || verified.atZone(SimulationCalendar.ZONE).toLocalDate().isBefore(navs.lastKey()))
+                && !coveredForSimulation(code, market, navs, first, today, calendar, asOf)) {
             if (verified == null) throw invalid("分红资料尚未核验，暂不确认交易和收益。");
             throw invalid("分红核验日期早于最新净值，等待后台更新后结算。");
         }
@@ -271,13 +290,13 @@ public final class SimulationAccounting {
      * 不写入或扩展分红水位，不用空表、净值相同或过期凭证单独放行。
      */
     private static boolean coveredForSimulation(String code, Market market, NavigableMap<LocalDate, Nav> navs,
-                                                 LocalDate first, LocalDate today, SimulationCalendar calendar) {
+                                                 LocalDate first, LocalDate today, SimulationCalendar calendar,
+                                                 Instant asOf) {
         var proof = market.dividendCoverage();
         LocalDate last = navs.lastKey();
         if (proof == null || !market.supported() || market.reason() != null
-                || !"TUSHARE_PRO_FUND".equals(market.source())
                 || !"INTERVAL_VERIFIED".equals(market.refreshStatus())
-                || !EX_DATE_BASIS.equals(market.refreshMessage()) || !EX_DATE_BASIS.equals(proof.basis())
+                || proof.basis()==null || !proof.basis().equals(market.refreshMessage())
                 || code == null || !code.matches("[0-9]{6}") || !code.equals(market.fundCode())
                 || !code.equals(proof.fundCode()) || market.dividends() == null || !market.dividends().isEmpty()
                 || proof.startDate() == null || proof.startDate().isAfter(first) || !last.equals(proof.endDate())
@@ -285,6 +304,10 @@ public final class SimulationAccounting {
                 || !proof.evidenceSha256().matches("[0-9a-f]{64}")) return false;
         LocalDate observed = proof.observedAt().atZone(SimulationCalendar.ZONE).toLocalDate();
         if (observed.isBefore(last) || observed.isAfter(today)) return false;
+        if (EID_BASIS.equals(proof.basis())) {
+            return eidCoverage(market,navs,first,calendar,asOf);
+        }
+        if (!EX_DATE_BASIS.equals(proof.basis()) || !"TUSHARE_PRO_FUND".equals(market.source())) return false;
         for (var nav : market.navs()) {
             LocalDate day = nav.navDate();
             if (day.isBefore(first) || day.isAfter(last)) continue;
@@ -297,6 +320,45 @@ public final class SimulationAccounting {
             if (calendar.isSession(day) && !navs.containsKey(day)) return false;
         }
         return true;
+    }
+
+    /** 只接受本人 008888 持有区间的官网新凭证。收件时刻不当作公告日，旧行情不能补区间缺日。 */
+    private static boolean eidCoverage(Market market, NavigableMap<LocalDate,Nav> navs, LocalDate first,
+                                       SimulationCalendar calendar, Instant asOf) {
+        var proof = market.dividendCoverage();
+        if (!"008888".equals(market.fundCode()) || !first.equals(proof.startDate()) || asOf==null
+                || proof.observedAt().isAfter(asOf) || proof.expiresAt()==null || !asOf.isBefore(proof.expiresAt())
+                || proof.navsSha256()==null || !proof.navsSha256().matches("[0-9a-f]{64}")
+                || navs.size()!=market.navs().size() || !calendar.isSession(proof.endDate())) return false;
+        var sources = new TreeSet<String>();
+        var rows = new StringBuilder();
+        for (var nav : navs.values()) {
+            LocalDate day=nav.navDate();
+            if (EID_SOURCE.equals(nav.sourceCode())) {
+                if (nav.announcedOn()!=null || nav.receivedAt()==null || nav.receivedAt().isBefore(calendar.cutoff(day))
+                        || nav.receivedAt().isAfter(proof.observedAt()) || nav.revision()==null
+                        || !nav.revision().matches("[0-9a-f]{64}")) return false;
+            } else if (!day.isBefore(first) || !"TUSHARE_PRO_FUND".equals(nav.sourceCode())
+                    || nav.announcedOn()==null || nav.announcedOn().isBefore(day)
+                    || nav.announcedOn().isAfter(calendar.today(proof.observedAt()))) return false;
+            sources.add(nav.sourceCode());
+            if (day.isBefore(first)) continue;
+            if (!calendar.isSession(day) || nav.accumulatedNav()==null
+                    || nav.unitNav().compareTo(nav.accumulatedNav())!=0) return false;
+            rows.append(day).append('|').append(nav.unitNav().stripTrailingZeros().toPlainString()).append('|')
+                    .append(nav.accumulatedNav().stripTrailingZeros().toPlainString()).append('|')
+                    .append(nav.revision()).append('|').append(nav.receivedAt().getEpochSecond()).append('\n');
+        }
+        if (!String.join("+",sources).equals(market.source())) return false;
+        for (LocalDate day=first; day.isBefore(proof.endDate()); day=day.plusDays(1)) {
+            if (calendar.isSession(day) && !navs.containsKey(day)) return false;
+        }
+        try {
+            var hash=MessageDigest.getInstance("SHA-256").digest(rows.toString().getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash).equals(proof.navsSha256());
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
+        }
     }
 
     private static List<Dividend> canonicalDividends(List<Dividend> input, LocalDate first, LocalDate last) {

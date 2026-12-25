@@ -75,7 +75,7 @@ public class SimulationValuationService {
                 var orders=repo.orders(owner,query.fundCode());
                 if(opening==null&&orders.stream().noneMatch(o -> "CONFIRMED".equals(o.status()))) return true;
                 try {
-                    var value=SimulationAccounting.valueConfirmed(query.fundCode(),current.fundName(),orders,info,tradingCalendar,today,opening);
+                    var value=SimulationAccounting.valueConfirmed(query.fundCode(),current.fundName(),orders,info,tradingCalendar,now,opening);
                     repo.saveValuation(owner,current,value,new ValuationState(now,navDates,"CURRENT",null),now);
                     return true;
                 } catch(SimulationException error) {

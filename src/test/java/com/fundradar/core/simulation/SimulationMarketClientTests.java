@@ -88,6 +88,33 @@ class SimulationMarketClientTests {
                 "TS_EX_DATE_RECONCILIATION_V1"),data.dividendCoverage());
     }
 
+    @Test void eidCoverageUsesReceiptTimeWithoutInventingAnnouncementDate() {
+        String body = """
+                {"fundCode":"008888","fundName":"样本","supported":true,"source":"CSRC_EID_008888",
+                 "navs":[{"navDate":"2026-09-07","unitNav":"1","accumulatedNav":"1.0","revision":"%s",
+                           "sourceCode":"CSRC_EID_008888","receivedAt":"2026-09-08T22:13:22.899+08:00"},
+                          {"navDate":"2026-09-08","unitNav":"1.100","accumulatedNav":"1.1","revision":"%s",
+                           "sourceCode":"CSRC_EID_008888","receivedAt":"2026-09-08T22:13:22.899+08:00"}],
+                 "dividends":[],"refreshStatus":"INTERVAL_VERIFIED","refreshMessage":"CSRC_EID_008888_INTERVAL_V1",
+                 "dividendCoverage":{"fundCode":"008888","startDate":"2026-09-07","endDate":"2026-09-08",
+                   "observedAt":"2026-09-08T22:13:42.899+08:00","expiresAt":"2026-09-08T23:13:42.899+08:00",
+                   "evidenceSha256":"%s","navsSha256":"%s","basis":"CSRC_EID_008888_INTERVAL_V1"}}
+                """.formatted("a".repeat(64),"b".repeat(64),"e".repeat(64),SimulationEidCoverageTests.SERIES);
+        server.createContext("/", exchange -> {
+            var bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type","application/json");
+            exchange.sendResponseHeaders(200,bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        var data=client(Duration.ofSeconds(3)).market("008888",LocalDate.of(2026,9,7),LocalDate.of(2026,9,8));
+        assertNull(data.navs().get(0).announcedOn());
+        assertEquals(SimulationEidCoverageTests.PROOF,data.dividendCoverage());
+        assertEquals(SimulationEidCoverageTests.END,
+                SimulationEidCoverageTests.run(data,SimulationEidCoverageTests.NOW).position().navDate());
+    }
+
     @Test void scheduledCallsGenerateDistinctTracesAndRestoreCallerContext() {
         var traces = new ArrayList<String>();
         server.createContext("/", exchange -> {

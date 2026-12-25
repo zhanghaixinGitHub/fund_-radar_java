@@ -16,12 +16,22 @@ public final class SimulationTypes {
     public record CalendarData(String version, LocalDate coverageStart, LocalDate coverageEnd,
                                List<LocalDate> sessions, String assumption) {}
     public record Nav(LocalDate navDate, @JsonFormat(shape=JsonFormat.Shape.STRING) BigDecimal unitNav, @JsonFormat(shape=JsonFormat.Shape.STRING) BigDecimal accumulatedNav,
-                      LocalDate announcedOn, String revision) {}
+                      LocalDate announcedOn, String revision, String sourceCode, Instant receivedAt) {
+        public Nav(LocalDate navDate, BigDecimal unitNav, BigDecimal accumulatedNav, LocalDate announcedOn, String revision) {
+            this(navDate, unitNav, accumulatedNav, announcedOn, revision, null, null);
+        }
+    }
     public record Dividend(String eventKey, LocalDate recordDate, LocalDate exDate, LocalDate payDate,
                            @JsonFormat(shape=JsonFormat.Shape.STRING) BigDecimal cashPerUnit, boolean implemented, String revision) {}
     /** 只适用于模拟账本指定份额和日期范围的除息核对凭证，不是历史分红全量核验时间。 */
     public record SimulationDividendCoverage(String fundCode, LocalDate startDate, LocalDate endDate,
-                                             Instant observedAt, String evidenceSha256, String basis) {}
+                                             Instant observedAt, String evidenceSha256, String basis,
+                                             Instant expiresAt, String navsSha256) {
+        public SimulationDividendCoverage(String fundCode, LocalDate startDate, LocalDate endDate,
+                                          Instant observedAt, String evidenceSha256, String basis) {
+            this(fundCode, startDate, endDate, observedAt, evidenceSha256, basis, null, null);
+        }
+    }
     public record Market(String fundCode, String fundName, boolean supported, String reason, String source,
                          List<Nav> navs, List<Dividend> dividends, Instant dividendsVerifiedAt,
                          String refreshStatus, String refreshMessage, SimulationDividendCoverage dividendCoverage) {

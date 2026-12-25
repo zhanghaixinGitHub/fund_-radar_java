@@ -81,12 +81,13 @@ public class HoldingAdvicePolicy {
         boolean ratingCurrent=code.equals(rating.path("fundCode").asText())
                 && ratedOn!=null && !ratedOn.isAfter(today) && future(rating.path("validUntil").asText(),now)
                 && (!dailyReference || !ratedOn.isBefore(today.withDayOfMonth(1).minusMonths(1)));
-        boolean chipEstimated=false;
+        String chipEstimate=null;
         if(ratingCurrent && dailyReference && "008888".equals(code)) {
-            var coverage=chipCoverage(rating);
-            ratingCurrent=coverage!=ChipCoverage.INVALID;
-            chipEstimated=coverage==ChipCoverage.ESTIMATED;
+            var coverage=chipCoverage(rating,ratedOn,today);
+            ratingCurrent=coverage.valid();
+            chipEstimate=coverage.estimateSummary();
         }
+        boolean chipEstimated=chipEstimate!=null;
         boolean ratingUsable=ratingCurrent
                 && Set.of("SCORED","RATED").contains(rating.path("status").asText())
                 && number(rating,"score").isPresent();
@@ -201,7 +202,7 @@ public class HoldingAdvicePolicy {
         }
         String quality=ratingUsable?(qualityParts.isEmpty()?"已读取有效评分；分项业务解释尚不完整，总分不直接决定买卖。":String.join("；",qualityParts))
                 :partial==null?"基金质量依据尚不足。":partial.assessment();
-        if(ratingUsable && chipEstimated) quality=rating.path("summary").asText();
+        if(ratingUsable && chipEstimated) quality=chipEstimate;
         String timing="五日或二十日依据不足，暂不形成操作判断。";
         String action=null,summary="资料尚不足，暂不形成综合建议。";
         boolean estimatedMedium="ESTIMATED_OUTLOOK".equals(active.getOrDefault("T20_V1",json.createObjectNode())
@@ -407,10 +408,13 @@ public class HoldingAdvicePolicy {
     }
     private record ReferenceRating(String assessment,String gap) {}
 
-    private enum ChipCoverage { INVALID, ESTIMATED, MEASURED }
+    private record ChipCoverage(boolean valid,String estimateSummary) {
+        static final ChipCoverage INVALID=new ChipCoverage(false,null);
+        static final ChipCoverage MEASURED=new ChipCoverage(true,null);
+    }
 
     /** 五项评分的未实测权重包括沿用和默认。只核发布数据是否一致，不在建议端重算分数。 */
-    private static ChipCoverage chipCoverage(JsonNode rating) {
+    private static ChipCoverage chipCoverage(JsonNode rating,LocalDate ratedOn,LocalDate today) {
         String summary=rating.path("summary").asText("");
         // 仅旧版无明细且没有估算或权重说明的评分沿用原有口径。
         if(!rating.has("scoreCoverage") && !summary.contains("估算分") && !summary.contains("当期实测占"))
@@ -425,12 +429,103 @@ public class HoldingAdvicePolicy {
         var weights=CHIP_WEIGHTS.matcher(summary);
         boolean estimate=missing.signum()>0;
         if(estimate!=summary.contains("估算分")) return ChipCoverage.INVALID;
-        if(!weights.find()) return estimate || summary.contains("当期实测占") ? ChipCoverage.INVALID : ChipCoverage.MEASURED;
+        if(!weights.find()) {
+            if(summary.contains("当期实测占") || summary.contains("历史沿用占") || summary.contains("默认估算占"))
+                return ChipCoverage.INVALID;
+            return estimate ? historicalChipCoverage(rating,ratedOn,today,measured) : ChipCoverage.MEASURED;
+        }
         int current=Integer.parseInt(weights.group(1));
         int unmeasured=Integer.parseInt(weights.group(2))+Integer.parseInt(weights.group(3));
         if(measured.compareTo(BigDecimal.valueOf(current))!=0 || current+unmeasured!=100 || weights.find())
             return ChipCoverage.INVALID;
-        return estimate ? ChipCoverage.ESTIMATED : ChipCoverage.MEASURED;
+        return estimate ? new ChipCoverage(true,summary) : ChipCoverage.MEASURED;
+    }
+
+    private record ChipPart(String key,String name,int weight) {}
+    // 顺序和权重对应 Python 的 chip-link-composite-v1 发布口径。
+    private static final List<ChipPart> CHIP_PARTS=List.of(
+            new ChipPart("efficiency","跟踪质量",25),new ChipPart("return","同类收益排名",25),
+            new ChipPart("risk","下跌风险",25),new ChipPart("holdings","持仓集中度",15),
+            new ChipPart("cost","买卖费用",10));
+    private static final Pattern CHIP_STATE=Pattern.compile("当期|默认分|沿用 (\\d{4}-\\d{2}-\\d{2}) 实测");
+
+    /** 旧版已发布摘要没有三组百分比。逐项核实后仅在建议说明中补充，不修改评分快照。 */
+    private static ChipCoverage historicalChipCoverage(JsonNode rating,LocalDate ratedOn,LocalDate today,
+                                                       BigDecimal measured) {
+        var rows=rating.path("dimensions");
+        var coverage=rating.path("scoreCoverage");
+        if(!"SCORED".equals(rating.path("status").asText()) || !chipScore(rating)
+                || !rating.path("ratingRef").asText("").matches("[a-f0-9]{64}")
+                || !YearMonth.from(ratedOn).equals(YearMonth.from(today).minusMonths(1))
+                || !rows.isArray() || rows.size()!=CHIP_PARTS.size()) return ChipCoverage.INVALID;
+        var byKey=new HashMap<String,JsonNode>();
+        for(var row:rows) if(byKey.put(row.path("key").asText(),row)!=null) return ChipCoverage.INVALID;
+        int current=0,carried=0,defaults=0,points=0;
+        var estimates=new ArrayList<String>();
+        for(var part:CHIP_PARTS) {
+            var row=byKey.get(part.key());
+            if(row==null || !part.name().equals(row.path("name").asText())) return ChipCoverage.INVALID;
+            String explanation=row.path("explanation").asText("");
+            String marker="取值状态：";
+            int at=explanation.indexOf(marker);
+            if(!chipScore(row) || !explanation.startsWith("权重 "+part.weight()+"%。") || !explanation.endsWith("。")
+                    || at<0 || at!=explanation.lastIndexOf(marker)) return ChipCoverage.INVALID;
+            String state=explanation.substring(at+marker.length(),explanation.length()-1);
+            var match=CHIP_STATE.matcher(state);
+            if(!match.matches()) return ChipCoverage.INVALID;
+            if("默认分".equals(state)) {
+                if(number(row,"score").orElseThrow().compareTo(BigDecimal.valueOf(50))!=0 || !row.path("sources").isArray()
+                        || !row.path("sources").isEmpty()) return ChipCoverage.INVALID;
+                defaults+=part.weight();
+            } else {
+                if(!chipSources(row.path("sources"),today)) return ChipCoverage.INVALID;
+                if("当期".equals(state)) {
+                    current+=part.weight();
+                    points++;
+                    continue;
+                }
+                var prior=date(match.group(1));
+                if(prior==null || !prior.isBefore(ratedOn.withDayOfMonth(1))
+                        || prior.isBefore(ratedOn.withDayOfMonth(1).minusMonths(3))) return ChipCoverage.INVALID;
+                carried+=part.weight();
+            }
+            estimates.add(part.name()+state);
+        }
+        String summary=rating.path("summary").asText("");
+        String expected="五项综合评分。估算分。"+String.join("；",estimates)+"。";
+        if(measured.compareTo(BigDecimal.valueOf(current))!=0
+                || !dimensionCount(coverage.path("pointDimensions"),points)
+                || !dimensionCount(coverage.path("intervalDimensions"),0)
+                || !summary.startsWith(expected)) return ChipCoverage.INVALID;
+        String alerts=summary.substring(expected.length());
+        if(alerts.contains("沿用") || alerts.contains("默认分") || alerts.contains("估算分")
+                || alerts.contains("五项均采用当期数据")) return ChipCoverage.INVALID;
+        return new ChipCoverage(true,summary+"当期实测占 "+current+"%，历史沿用占 "+carried+"%，默认估算占 "+defaults+"%。");
+    }
+
+    private static boolean chipScore(JsonNode row) {
+        return number(row,"score").filter(v->v.signum()>=0 && v.compareTo(BigDecimal.valueOf(100))<=0).isPresent();
+    }
+
+    private static boolean dimensionCount(JsonNode count,int expected) {
+        return count.isIntegralNumber() && count.canConvertToInt() && count.intValue()==expected;
+    }
+
+    private static boolean chipSources(JsonNode sources,LocalDate today) {
+        if(!sources.isArray() || sources.isEmpty()) return false;
+        for(var source:sources) {
+            if(source.path("title").asText("").isBlank()) return false;
+            try {
+                var uri=java.net.URI.create(source.path("url").asText(""));
+                if(!uri.isAbsolute() || uri.getHost()==null || !Set.of("http","https").contains(uri.getScheme()))
+                    return false;
+            } catch(IllegalArgumentException e) {return false;}
+            if(source.hasNonNull("publishedOn")) {
+                var published=date(source.path("publishedOn").asText());
+                if(published==null || published.isAfter(today)) return false;
+            }
+        }
+        return true;
     }
 
     private ReferenceRating partialRating(JsonNode rating,ObjectNode result) {

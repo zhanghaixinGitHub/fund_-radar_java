@@ -126,7 +126,7 @@ public class SimulationService {
             var fees=repo.loadFees();
             for(var opening:openings) {
                 var calculation=SimulationAccounting.calculate(opening.fundCode(),opening.fundName(),repo.orders(user,opening.fundCode()),
-                        markets.get(opening.fundCode()),calendar,start,fees,opening);
+                        markets.get(opening.fundCode()),calendar,now,fees,opening);
                 repo.saveOpeningBalance(user,opening,now); repo.saveCalculation(user,calculation,now);
             }
             repo.audit(user,"SIM_OPENING_BALANCES_ADOPTED",baseline.snapshotId().toString());
@@ -177,7 +177,7 @@ public class SimulationService {
                 // 避免依赖上一轮结算快照在两次结算之间的滞后窗口；行情待核对时退回快照保守值。
                 try {
                     Calculation check=SimulationAccounting.calculate(request.fundCode(),market.fundName(),
-                            repo.orders(user,request.fundCode()),market,calendar,calendar.today(now),repo.loadFees(),opening);
+                            repo.orders(user,request.fundCode()),market,calendar,now,repo.loadFees(),opening);
                     available=check.position().availableShares().subtract(check.position().frozenShares());
                 } catch(SimulationException ignored) { /* 结算暂不可重放，沿用快照可用份额 */ }
                 if (position==null || request.shares().compareTo(available)>0) {
@@ -380,7 +380,7 @@ public class SimulationService {
                 if(market==null) { repo.issue(user,code,"行情服务暂不可用，保留上次估值。",now); continue; }
                 try {
                     List<Order> orders=repo.orders(user,code);
-                    Calculation calculation=SimulationAccounting.calculate(code,market.fundName(),orders,market,calendar,calendar.today(now),fees,openings.get(code));
+                    Calculation calculation=SimulationAccounting.calculate(code,market.fundName(),orders,market,calendar,now,fees,openings.get(code));
                     repo.saveCalculation(user,calculation,now);
                 } catch(SimulationException error) { repo.issue(user,code,error.getMessage(),now); }
             }
@@ -405,7 +405,7 @@ public class SimulationService {
                 if(market==null) { repo.issue(user,code,"行情服务暂不可用，保留上次估值。",now); continue; }
                 try {
                     List<Order> orders=repo.orders(user,code);
-                    Calculation calculation=SimulationAccounting.calculate(code,market.fundName(),orders,market,calendar,calendar.today(now),fees,openings.get(code));
+                    Calculation calculation=SimulationAccounting.calculate(code,market.fundName(),orders,market,calendar,now,fees,openings.get(code));
                     repo.saveCalculation(user,calculation,now);
                 } catch(SimulationException error) { repo.issue(user,code,error.getMessage(),now); }
             }

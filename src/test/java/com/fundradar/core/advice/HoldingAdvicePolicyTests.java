@@ -129,6 +129,104 @@ class HoldingAdvicePolicyTests {
         assertTrue(result.path("facts").toString().contains("估算分60.7"));
         assertFalse(result.path("facts").toString().contains("总分"));
     }
+
+    // 11 月 30 日已发布评分原有的摘要、分数、分项状态及来源格式。标识和链接使用测试值。
+    private ObjectNode novemberChipRating() {
+        var rating=json.createObjectNode().put("fundCode","008888").put("status","SCORED")
+                .put("ratingRef","ab".repeat(32)).put("asOfDate","2026-11-30")
+                .put("validUntil","2027-01-03T12:06:54.086149+00:00").put("score","46.20")
+                .put("summary","五项综合评分。估算分。跟踪质量沿用 2026-09-30 实测。");
+        rating.putObject("scoreCoverage").put("pointWeight","75").put("missingWeight","25")
+                .put("intervalWeight","0").put("pointDimensions",4).put("intervalDimensions",0);
+        var parts=rating.putArray("dimensions");
+        for(String[] row:new String[][]{
+                {"efficiency","跟踪质量","25","89.84","沿用 2026-09-30 实测"},
+                {"return","同类收益排名","25","35.00","当期"},{"risk","下跌风险","25","20.00","当期"},
+                {"holdings","持仓集中度","15","0.00","当期"},{"cost","买卖费用","10","100.00","当期"}}) {
+            var item=parts.addObject().put("key",row[0]).put("name",row[1]).put("score",row[3])
+                    .put("explanation","权重 "+row[2]+"%。按原月评方法计算。 取值状态："+row[4]+"。");
+            var source=item.putArray("sources").addObject().put("title",row[1]+"原文")
+                    .put("url","https://example.invalid/"+row[0]).putNull("publishedOn");
+            if(row[0].equals("holdings")) source.put("publishedOn","2026-10-27");
+        }
+        return rating;
+    }
+
+    private ObjectNode decemberAdvice(ObjectNode input) throws Exception {
+        var owner=personal();
+        ((ObjectNode)owner.path("position")).put("navDate","2026-12-23");
+        return policy.decide("008888",owner,input,json.nullNode(),json.nullNode(),
+                Instant.parse("2026-12-23T16:45:43Z"),true,true);
+    }
+
+    @Test void historicalChipEstimateIsExplainedWithoutRewritingPublishedEvidence() throws Exception {
+        var rating=novemberChipRating();
+        var original=rating.deepCopy();
+        var report=decemberAdvice(rating);
+        assertEquals(original,rating);
+        assertTrue(report.path("facts").toString().contains("估算分46.20"));
+        assertFalse(report.path("facts").toString().contains("总分46.20"));
+        assertEquals("五项综合评分。估算分。跟踪质量沿用 2026-09-30 实测。当期实测占 75%，历史沿用占 25%，默认估算占 0%。",
+                report.path("qualityAssessment").asText());
+        assertEquals("QUALIFIED",report.path("adviceState").asText());
+        assertFalse(report.path("missingOptionalFactors").toString().contains("缺本期有效评分"));
+        assertTrue(report.path("missingOptionalFactors").toString().contains("尚缺当期实测"));
+        assertTrue(report.path("missingOptionalFactors").toString().contains("支付宝"));
+        assertTrue(report.path("reassessmentConditions").toString().contains("重评基金质量"));
+    }
+
+    @Test void legacyChipCoverageSeparatesDefaultsFromCarryAndRejectsWrongDefaultScore() throws Exception {
+        var rating=novemberChipRating().put("summary","五项综合评分。估算分。跟踪质量沿用 2026-08-31 实测；买卖费用默认分。");
+        ((ObjectNode)rating.path("scoreCoverage")).put("pointWeight","65").put("missingWeight","35")
+                .put("pointDimensions",3);
+        ((ObjectNode)rating.path("dimensions").get(0)).put("explanation","权重 25%。取值状态：沿用 2026-08-31 实测。");
+        var cost=(ObjectNode)rating.path("dimensions").get(4);
+        cost.put("explanation","权重 10%。取值状态：默认分。").put("score","50.00").putArray("sources");
+        assertTrue(decemberAdvice(rating).path("qualityAssessment").asText().contains(
+                "当期实测占 65%，历史沿用占 25%，默认估算占 10%"));
+        cost.put("score","49.99");
+        assertTrue(decemberAdvice(rating).path("missingOptionalFactors").toString().contains("缺本期有效评分"));
+    }
+
+    @Test void legacyChipEstimateStillRejectsStaleIncompleteOrConflictingEvidence() throws Exception {
+        for(String issue:List.of("expired","oldMonth","noRef","noScore","missing","duplicate","wrongName",
+                "badWeight","unscored","noSource","noTitle","badUrl","futureSource","missingState","twoStates",
+                "carryTooOld","carryThisMonth","wrongSummary","badCount","wrongCoverage","partialWeights")) {
+            var rating=novemberChipRating();
+            var first=(ObjectNode)rating.path("dimensions").get(0);
+            var source=(ObjectNode)first.path("sources").get(0);
+            var coverage=(ObjectNode)rating.path("scoreCoverage");
+            switch(issue) {
+                case "expired" -> rating.put("validUntil","2026-12-23T16:45:43Z");
+                case "oldMonth" -> rating.put("asOfDate","2026-10-30");
+                case "noRef" -> rating.remove("ratingRef");
+                case "noScore" -> rating.remove("score");
+                case "missing" -> rating.withArray("dimensions").remove(4);
+                case "duplicate" -> first.put("key","return");
+                case "wrongName" -> first.put("name","买卖费用");
+                case "badWeight" -> first.put("explanation","权重 15%。取值状态：沿用 2026-09-30 实测。");
+                case "unscored" -> first.putNull("score");
+                case "noSource" -> first.putArray("sources");
+                case "noTitle" -> source.remove("title");
+                case "badUrl" -> source.put("url","//example.invalid");
+                case "futureSource" -> source.put("publishedOn","2026-12-25");
+                case "missingState" -> first.put("explanation","权重 25%。");
+                case "twoStates" -> first.put("explanation","权重 25%。取值状态：当期。取值状态：沿用 2026-09-30 实测。");
+                case "carryTooOld","carryThisMonth" -> {
+                    String prior=issue.equals("carryTooOld")?"2026-07-31":"2026-11-01";
+                    first.put("explanation","权重 25%。取值状态：沿用 "+prior+" 实测。");
+                    rating.put("summary","五项综合评分。估算分。跟踪质量沿用 "+prior+" 实测。");
+                }
+                case "wrongSummary" -> rating.put("summary","五项综合评分。估算分。下跌风险沿用 2026-09-30 实测。");
+                case "badCount" -> coverage.put("pointDimensions",3);
+                case "wrongCoverage" -> coverage.put("pointWeight","85").put("missingWeight","15");
+                case "partialWeights" -> rating.put("summary",rating.path("summary").asText()+"历史沿用占 25%。");
+            }
+            var refused=decemberAdvice(rating);
+            assertTrue(refused.path("missingOptionalFactors").toString().contains("缺本期有效评分"),issue);
+            assertFalse(refused.path("facts").toString().contains("估算分46.20"),issue);
+        }
+    }
     @Test void fullChipLegacyAndOtherContractsKeepTheirOriginalRules() throws Exception {
         var full=estimatedChipRating().put("summary","五项综合评分。五项均采用当期数据。"
                 +"当期实测占 100%，历史沿用占 0%，默认估算占 0%。");
